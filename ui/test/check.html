@@ -1,0 +1,802 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>RUNNING</title>
+<link rel="stylesheet" href="../css/base.css">
+<link rel="stylesheet" href="../css/flow.css">
+<link rel="stylesheet" href="../css/views.css">
+<style>
+  /* a fixed, known-size stage so layout is deterministic */
+  html, body { width: 1440px; height: 900px; overflow: hidden; }
+</style>
+<script>window.HG_CONFIG = { autostart: false };</script>
+</head>
+<body>
+<div id="app"></div>
+<pre id="out"></pre>
+
+<script src="../js/core.js"></script>
+<script src="../sample-snapshot.js"></script>
+<script src="../samples/guard-off.js"></script>
+<script src="../samples/empty.js"></script>
+<script src="../samples/crowded.js"></script>
+<script src="../samples/long-names.js"></script>
+<script src="../samples/no-battery.js"></script>
+<script src="../samples/held.js"></script>
+<script src="../js/sim.js"></script>
+<script src="../js/flow.js"></script>
+<script src="../js/processes.js"></script>
+<script src="../js/history.js"></script>
+<script src="../js/rules.js"></script>
+<script src="../js/log.js"></script>
+<script src="../js/drill.js"></script>
+<script src="../js/perf.js"></script>
+<script src="../js/shell.js"></script>
+<script>
+(function () {
+  var failures = [];
+  var log = [];
+  function ok(cond, msg) { log.push((cond ? "ok   " : "FAIL ") + msg); if (!cond) failures.push(msg); }
+  function eq(a, b, msg) { ok(a === b, msg + " (got " + JSON.stringify(a) + ", want " + JSON.stringify(b) + ")"); }
+  function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function live(sel) {
+    return Array.prototype.filter.call(document.querySelectorAll(sel), function (el) {
+      return !el.closest("[data-leaving]");
+    });
+  }
+  var app;
+  /* no junk anywhere a person can read: text, tooltips, SVG labels */
+  function noJunk(name) {
+    var bad = /\bNaN\b|\bundefined\b|\bnull\b|Infinity|\[object/;
+    var text = app.textContent;
+    var titles = Array.prototype.map.call(app.querySelectorAll("[title]"), function (e) { return e.getAttribute("title"); }).join("\n");
+    var m = bad.exec(text) || bad.exec(titles);
+    ok(!m, name + ": no NaN/undefined/null in text or tooltips" + (m ? " (found " + m[0] + ")" : ""));
+  }
+  /* a fresh feed: move the clock far ahead so the flow starts from scratch */
+  var clock = HG.SAMPLE.t;
+  function fresh(s) { s = HG.clone(s); clock += 1000; s.t = clock; return s; }
+  function next(s) { s = HG.clone(s); clock += 1; s.t = clock; return s; }
+  function proc(pid, name, watts, status, extra) {
+    var p = { pid: pid, ppid: 1, name: name, cmd: name, folder: "~/Desktop/code/x", project: "x", cpu: 30, pcore: 50,
+      watts: watts, mem: 1e8, started: HG.SAMPLE.t - 100, status: status, manual: false, exempt: false, canPause: true, why: "test" };
+    for (var k in extra || {}) p[k] = extra[k];
+    return p;
+  }
+
+  async function run() {
+    if (!window.HG) throw new Error("HG namespace missing");
+    // formatting
+    eq(HG.fmt.watts(0.0213), "0.02 W", "fmt.watts under 1 W");
+    eq(HG.fmt.watts(3.046), "3.0 W", "fmt.watts over 1 W");
+    eq(HG.fmt.temp(30.44), "30.4 °C", "fmt.temp");
+    eq(HG.fmt.watts(null), "—", "fmt.watts of nothing");
+    eq(HG.fmt.pct(175.9), "176%", "fmt.pct");
+    eq(HG.fmt.bytes(412000000), "393 MB", "fmt.bytes");
+    eq(HG.fmt.duration(4380), "1 h 13 min", "fmt.duration");
+    eq(HG.fmt.ago(100, 104), "4 s ago", "fmt.ago");
+
+    // public API for later views
+    ok(typeof HG.store.get === "function", "HG.store.get");
+    ok(typeof HG.on === "function", "HG.on");
+    ok(typeof HG.tabs.register === "function", "HG.tabs.register");
+    ok(typeof window.heat.update === "function" && typeof window.heat.history === "function", "window.heat entry points");
+    ok(typeof window.heat.visibility === "function", "window.heat.visibility");
+
+    // (f) normalize never changes the caller's object, including the shared sample
+    var sampleBefore = JSON.stringify(HG.SAMPLE);
+    var early = fresh(HG.SAMPLE);
+    early.processes.push({ pid: 5, name: null, cpu: "x" });
+    var earlyBefore = JSON.stringify(early);
+    // (b) a snapshot that arrives before the shell starts is still shown
+    window.heat.update(early);
+    ok(JSON.stringify(early) === earlyBefore, "normalize leaves the incoming snapshot alone");
+    HG.shell.start({ root: document.getElementById("app"), sim: false });
+    app = document.getElementById("app");
+    ok(document.querySelector(".top").textContent.indexOf("30.4 °C") >= 0, "a snapshot from before start is rendered by the header");
+    var seen = 0;
+    HG.on("snapshot", function () { seen++; });
+
+    // the sample: one node per top process + rest of Mac (fixed expected counts)
+    window.heat.update(HG.SAMPLE);
+    await wait(30);
+    ok(seen === 1, "HG.on('snapshot') fires");
+    ok(HG.store.get() && HG.store.get().t === HG.SAMPLE.t, "HG.store.get returns the last snapshot");
+    eq(live('[data-node="proc"]').length, 8, "sample: 8 source nodes");
+    eq(live('[data-node="rest"]').length, 1, "sample: rest of Mac");
+    ok(live('[data-node="proc"][data-pid="76107"]').length === 1, "sample: the training job is shown");
+    ok(live('[data-node="proc"][data-pid="9007"]').length === 0, "sample: idle tail processes are not shown");
+    noJunk("sample");
+
+    // the threshold (with six or more sources): shown at ≥ 0.05 W or when held, kept down to 0.03 W, dropped below
+    var th = fresh(HG.SAMPLE);
+    th.processes = [
+      proc(1, "a", 0.06, "watched"), proc(2, "b", 0.05, "idle"), proc(3, "c", 0.049, "idle"),
+      proc(4, "d", 0, "paused"), proc(5, "e", 0.01, "slowed"), proc(6, "f", 0.03, "outside"),
+      proc(7, "g", 0.3, "watched"), proc(8, "h", 0.2, "outside"), proc(9, "i", 0.1, "idle")
+    ];
+    window.heat.update(th);
+    eq(live('[data-node="proc"]').length, 7, "threshold: a, b, g, h, i, held d and e shown; c (0.049 W) and f not");
+    ok(live('[data-node="proc"][data-pid="3"]').length === 0, "threshold: 0.049 W stays out");
+    var th2 = next(th); th2.processes[1].watts = 0.04;
+    window.heat.update(th2);
+    ok(live('[data-node="proc"][data-pid="2"]').length === 1, "hysteresis: 0.04 W keeps a shown source");
+    var th3 = next(th2); th3.processes[1].watts = 0.02;
+    window.heat.update(th3);
+    eq(live('[data-node="proc"]').length, 6, "hysteresis: under 0.03 W it leaves");
+    ok(live('[data-node="proc"][data-pid="2"]').length === 0, "hysteresis: the 0.02 W source is gone");
+
+    // never fewer than six: a source that drops under the threshold stays while it is needed to make six,
+    // and a bigger idle process takes its slot only after beating it by 15% for 3 s
+    var th4 = next(th3); th4.processes[8].watts = 0.01;
+    window.heat.update(th4);
+    eq(live('[data-node="proc"]').length, 6, "minimum: still six sources when one drops under the threshold");
+    ok(live('[data-node="proc"][data-pid="9"]').length === 1, "minimum: the source that dropped keeps its slot for now");
+    var th5 = th4;
+    for (var k = 0; k < 2; k++) { th5 = next(th5); window.heat.update(th5); }
+    ok(live('[data-node="proc"][data-pid="9"]').length === 1, "minimum: no swap before 3 s");
+    for (k = 0; k < 3; k++) { th5 = next(th5); window.heat.update(th5); }
+    ok(live('[data-node="proc"][data-pid="3"]').length === 1 && live('[data-node="proc"][data-pid="9"]').length === 0,
+      "minimum: after 3 s the bigger idle process (0.049 W) takes the slot");
+    eq(live('[data-node="proc"]').length, 6, "minimum: still six after the swap");
+    // small changes among tiny idle processes don't reshuffle anything
+    var th6 = next(th5); th6.processes[5].watts = 0.0495;
+    for (k = 0; k < 5; k++) { th6 = next(th6); window.heat.update(th6); }
+    ok(live('[data-node="proc"][data-pid="6"]').length === 0 && live('[data-node="proc"][data-pid="3"]').length === 1,
+      "minimum: a process only slightly bigger (0.0495 W) doesn't push out a 0.049 W filler");
+
+    // a quiet Mac still reads as a working system: six sources though only one is over 0.05 W
+    var quiet = fresh(HG.SAMPLE);
+    quiet.processes = [proc(31, "busy", 0.8, "watched")].concat([0.02, 0.015, 0.012, 0.009, 0.004, 0.002, 0.001, 0.0005]
+      .map(function (w, i) { return proc(40 + i, "quiet" + i, w, "idle", { cpu: 1, project: null, folder: "/" }); }));
+    window.heat.update(quiet);
+    await wait(30);
+    eq(live('[data-node="proc"]').length, 6, "quiet Mac: 6 source nodes though only one is over 0.05 W");
+    eq(live('[data-node="rest"]').length, 1, "quiet Mac: rest of Mac");
+    ok([31, 40, 41, 42, 43, 44].every(function (pid) { return live('[data-node="proc"][data-pid="' + pid + '"]').length === 1; }),
+      "quiet Mac: the top six by watts are the ones shown");
+    ok(live('[data-node="proc"][data-pid="45"]').length === 0, "quiet Mac: the seventh is folded into rest of Mac");
+    var idleEdges = Array.prototype.filter.call(document.querySelectorAll('.src-g[data-status="idle"]'), function (g) {
+      return !g.hasAttribute("data-leaving");
+    }).map(function (g) { return g.querySelector(".pipe.up .p-edge").style.stroke.replace(/\s/g, ""); });
+    eq(idleEdges.length, 5, "quiet Mac: five idle fillers");
+    ok(idleEdges.every(function (s) { return s.indexOf("158,174,124") >= 0; }), "quiet Mac: idle fillers are drawn in the quiet 'left alone' colour");
+    noJunk("quiet Mac");
+    var q2 = next(quiet); q2.processes[6].watts = 0.0046;   // pid 45 edges past the smallest filler (0.004 W)
+    for (k = 0; k < 5; k++) { q2 = next(q2); window.heat.update(q2); }
+    ok(live('[data-node="proc"][data-pid="45"]').length === 0 && live('[data-node="proc"][data-pid="44"]').length === 1,
+      "quiet Mac: tiny wobbles among idle processes don't swap fillers");
+    var q3 = next(q2); q3.processes[6].watts = 0.025;
+    for (k = 0; k < 4; k++) { q3 = next(q3); window.heat.update(q3); }
+    ok(live('[data-node="proc"][data-pid="45"]').length === 1 && live('[data-node="proc"][data-pid="44"]').length === 0,
+      "quiet Mac: a clearly bigger one takes the smallest filler's slot after 3 s");
+    eq(live('[data-node="proc"]').length, 6, "quiet Mac: still six");
+
+    // the inspector: click a source, pause needs a second click
+    window.heat.update(fresh(HG.SAMPLE));
+    var sent = [], realSend = HG.send;
+    HG.send = function (o) { sent.push(o); return true; };
+    live('[data-node="proc"][data-pid="76107"]')[0].click();
+    await wait(30);
+    ok(!document.querySelector(".insp").hidden, "clicking a source opens its inspector");
+    var pauseBtn = function () { return Array.prototype.filter.call(document.querySelectorAll(".insp .act"), function (b) { return /pause/i.test(b.textContent); })[0]; };
+    pauseBtn().click();
+    eq(sent.length, 0, "first pause click only asks to confirm");
+    pauseBtn().click();
+    ok(sent.length === 1 && sent[0].cmd === "pause" && sent[0].pid === 76107, "second click sends {cmd:'pause', pid}");
+    var shownStart = function () { return HG.store.get().processes.filter(function (q) { return q.pid === 76107; })[0].started; };
+    ok(sent[0] && typeof sent[0].started === "number" && sent[0].started === shownStart(),
+      "the inspector's pause carries the start time it showed, so the app can tell a reused pid");
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    ok(document.querySelector(".insp").hidden, "Esc closes the inspector");
+    HG.send = realSend;
+
+    // hostile text is shown as text, never parsed as markup
+    window.__pwned = 0;
+    var evil = fresh(HG.SAMPLE);
+    var p0 = evil.processes.filter(function (p) { return p.pid === 76107; })[0];
+    p0.name = '<img src=x onerror="window.__pwned=1">';
+    p0.cmd = '"><script>window.__pwned=2<\/script>';
+    p0.folder = '~/<b onmouseover="window.__pwned=3">x</b>';
+    p0.project = '<svg onload="window.__pwned=4">';
+    p0.why = '<img src=y onerror="window.__pwned=5">';
+    evil.guard.reason = '<img src=z onerror="window.__pwned=6">';
+    evil.guard.warnings = ['<i onclick="x">warn</i>'];
+    evil.events.push({ t: evil.t, kind: '<b>', text: '<img src=w onerror="window.__pwned=7">' });
+    evil.limits.roots = ['<u>~/Desktop</u>'];
+    window.heat.update(evil);
+    live('[data-node="proc"][data-pid="76107"]')[0].click();
+    await wait(60);
+    eq(window.__pwned, 0, "injection: no handler ran");
+    eq(app.querySelectorAll("img, script, b[onmouseover], i[onclick], u, [onerror], [onload]").length, 0, "injection: no injected elements in the page");
+    ok(app.textContent.indexOf('<img src=x onerror="window.__pwned=1">') >= 0, "injection: the name is shown literally");
+    ok(document.querySelector(".insp").textContent.indexOf("<script>") >= 0, "injection: the command is shown literally in the inspector");
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+
+    // held: one slowed, one paused, one manual
+    var held = HG.SAMPLES.held;
+    ok(held.processes.some(function (p) { return p.status === "slowed"; }), "held sample has a slowed process");
+    ok(held.processes.some(function (p) { return p.status === "paused" && !p.manual; }), "held sample has a paused process");
+    ok(held.processes.some(function (p) { return p.manual; }), "held sample has a manual hold");
+    window.heat.update(fresh(held));
+    await wait(30);
+    eq(live('[data-valve="closed"]').length, 2, "held: two closed valves (guard + manual)");
+    eq(live('[data-valve="half"]').length, 1, "held: one half valve");
+    eq(live('[data-node="proc"]').length, 8, "held: 8 source nodes");
+    eq(live('.valve[data-manual="yes"]').length, 1, "held: the manual hold is marked");
+    noJunk("held");
+
+    // guard off: says so, no actuators, no control lines
+    window.heat.update(fresh(HG.SAMPLES["guard-off"]));
+    await wait(30);
+    ok(app.textContent.indexOf("guard isn't running") >= 0, "guard-off says the guard isn't running");
+    eq(live('[data-valve="closed"]').length + live('[data-valve="half"]').length, 0, "guard-off: no held valves");
+    eq(live('.valve[data-actuated="yes"]').length, 0, "guard-off: no valve shows an actuator");
+    eq(document.querySelector(".sig-bus").getAttribute("d"), "", "guard-off: no control lines");
+    eq(document.querySelector(".guard").getAttribute("data-level"), "-1", "guard-off: guard block is in its off state");
+    ok(document.querySelector(".snooze").disabled, "guard-off: snooze is disabled");
+    noJunk("guard-off");
+
+    // the other variants hold together (fixed expected counts)
+    var want = { empty: 6, crowded: 8, "long-names": 8, "no-battery": 8 };
+    for (var name in want) {
+      var s = HG.SAMPLES[name];
+      ok(!!s, name + " sample exists");
+      if (!s) continue;
+      window.heat.update(fresh(s));
+      await wait(30);
+      eq(live('[data-node="proc"]').length, want[name], name + ": node count");
+      eq(live('[data-node="rest"]').length, 1, name + ": rest of Mac present");
+      noJunk(name);
+    }
+    ok(HG.SAMPLES.crowded.processes.filter(function (p) { return p.cpu >= 25; }).length >= 40, "crowded has 40+ busy processes");
+    ok(HG.SAMPLES["long-names"].processes.some(function (p) { return p.name.length >= 60 && p.cmd.length >= 300; }), "long-names has a 60-char name and 300-char command");
+
+    // a minimal snapshot: everything optional missing
+    var threw = null;
+    try { clock += 1000; window.heat.update({ v: 1, t: clock }); } catch (e) { threw = e; }
+    ok(!threw, "minimal snapshot: no exception");
+    await wait(30);
+    eq(live('[data-node="proc"]').length, 0, "minimal snapshot: no sources");
+    ok(app.textContent.indexOf("guard isn't running") >= 0, "minimal snapshot: guard shown as not running");
+    noJunk("minimal");
+
+    // null and wrong-typed fields
+    var nulls = fresh(HG.SAMPLE);
+    nulls.power = null; nulls.sensors = { battery: null, chip: "hot" }; nulls.guard.warnings = [null, 5];
+    nulls.processes = [proc(11, null, null, "watched", { cpu: "abc", pcore: null, mem: null, started: null, cmd: null, folder: null, project: null }),
+      proc(12, "ok", 1.2, "bogus-status")];
+    window.heat.update(nulls);
+    await wait(30);
+    eq(live('[data-node="proc"]').length, 2, "nulls: both processes show (fewer than six)");
+    eq(live('[data-node="proc"][data-pid="12"]')[0] && live('[data-node="proc"][data-pid="12"]')[0].getAttribute("data-status"), "idle",
+      "nulls: the 1.2 W process shows (unknown status treated as idle)");
+    noJunk("nulls");
+
+    // malformed list entries are dropped, the rest still renders
+    var bad = fresh(HG.SAMPLE);
+    bad.guard.reason = "malformed entries test";
+    bad.processes = [null, 5, "x", [], { name: "no pid" }, proc(21, "survivor", 1.0, "watched")];
+    bad.events = [null, "x", { text: "no time" }, { t: bad.t, text: "fine", kind: "info" }];
+    window.heat.update(bad);
+    await wait(30);
+    eq(live('[data-node="proc"]').length, 1, "malformed: the one good process renders");
+    ok(document.querySelector(".g-reason").textContent === "Malformed entries test", "malformed: the rest of the view updated");
+    eq(HG.store.get().events.length, 1, "malformed: bad events dropped");
+
+    // the native app may pass JSON text
+    window.heat.update(JSON.stringify(fresh(HG.SAMPLE)));
+    eq(HG.store.get().processes.length, HG.SAMPLE.processes.length, "JSON string snapshot accepted");
+    eq(live('[data-node="proc"]').length, 8, "JSON string snapshot renders");
+
+    // snapshot filters (used by the drill) see updates before the views
+    var offF = HG.addSnapshotFilter(function (s) { var c = HG.clone(s); c.sensors.battery = 39.9; return c; });
+    window.heat.update(next(HG.SAMPLE));
+    ok(HG.store.get().sensors.battery === 39.9 && HG.store.raw().sensors.battery === 30.4, "snapshot filter applies, raw kept");
+    offF();
+
+    // visibility stops and resumes the loop (the window counts as focused here)
+    window.heat.focus(true);
+    window.heat.visibility(false);
+    ok(HG.anim.running === false, "visibility(false) stops the animation loop");
+    window.heat.visibility(true);
+    await wait(80);
+    ok(HG.anim.running === true, "visibility(true) resumes the animation loop");
+    ok(HG.anim.fps <= 20, "animation capped at 20 fps");
+    // a window that isn't focused shows a still frame: the loop stops, the comets stay
+    window.heat.update(next(HG.SAMPLE));
+    window.heat.focus(false);
+    ok(HG.anim.running === false, "focus(false) stops the animation loop");
+    var cv = document.querySelector(".flow-cv"), cx = cv.getContext("2d");
+    var px = cx.getImageData(0, 0, cv.width, cv.height).data, lit = 0;
+    for (var pi = 3; pi < px.length; pi += 4) if (px[pi]) lit++;
+    ok(lit > 500, "unfocused: the still frame keeps its comets (" + lit + " px)");
+    window.heat.update(next(HG.SAMPLE));
+    ok(HG.anim.running === false, "unfocused: a new reading doesn't restart the loop");
+    window.heat.focus(true);
+    await wait(60);
+    ok(HG.anim.running === true, "focus(true) resumes the animation loop");
+    // nothing that changes every second runs a CSS transition (once any fade
+    // from a real change, like the heat tone above, has finished)
+    await wait(600);
+    [".c-gbar i", ".cores b", ".src-split i", ".tank-fill", ".g-bar i"].forEach(function (sel) {
+      var el = document.querySelector(sel);
+      var d = el ? getComputedStyle(el).transitionDuration : "missing";
+      ok(el && d.split(",").every(function (x) { return parseFloat(x) === 0; }), "no transition on per-second " + sel + " (" + d + ")");
+    });
+    await task6();
+    await task9();
+    ok(JSON.stringify(HG.SAMPLE) === sampleBefore, "HG.SAMPLE is never changed by updates");
+  }
+  /* ---------- Task 6: the other tabs, the drill, the deferred fixes ---------- */
+  function rowsOf() { return Array.prototype.slice.call(document.querySelectorAll(".proc-view tr.prow")); }
+  function pidsOf() { return rowsOf().map(function (r) { return +r.getAttribute("data-pid"); }); }
+  function domCount() { return document.getElementsByTagName("*").length; }
+  function spySend() {
+    var sent = [], real = HG.send;
+    HG.send = function (o) { sent.push(o); return true; };
+    return { sent: sent, restore: function () { HG.send = real; } };
+  }
+  function pillText() { return document.querySelector(".live-pill").textContent; }
+
+  async function task6() {
+    HG.tabs.show("flow");
+    await wait(20);
+
+    // (e) HG.h has no innerHTML option
+    var hx = HG.h("div", { html: "<b>x</b>" });
+    ok(!hx.querySelector("b"), "HG.h ignores an html option (no innerHTML)");
+
+    // (c) a missing guard pid never reads "pid undefined"
+    var nopid = fresh(HG.SAMPLE);
+    delete nopid.guard.pid;
+    window.heat.update(nopid);
+    await wait(20);
+    ok(document.querySelector(".statusbar").textContent.indexOf("guard on") >= 0, "no pid: status bar still says the guard is on");
+    noJunk("no pid");
+
+    // the real app's guard-off snapshot: level -1, "OFF", pid null, pressure -1
+    var off = fresh(HG.SAMPLES["guard-off"]);
+    off.guard.level = -1; off.guard.levelName = "OFF"; off.guard.pid = null;
+    off.sensors.pressure = -1; off.sensors.pressureName = null;
+    off.limits.roots = ["~/Desktop"];
+    window.heat.update(off);
+    await wait(20);
+    eq(HG.store.get().sensors.pressure, null, "pressure -1 means unknown (null)");
+    noJunk("swift guard-off on flow");
+    ok(!/level -1|-1 /.test(app.textContent), "guard-off: no -1 shown anywhere on flow");
+
+    // (a) a stale feed says so and stops pretending to be live
+    window.heat.update(fresh(HG.SAMPLE));
+    var realAge = HG.store.age;
+    HG.store.age = function () { return 12.4; };
+    HG.shell.tick();
+    ok(/stale/i.test(pillText()) && /12 s/.test(pillText()), "stale feed: the pill says STALE 12 s (got " + pillText() + ")");
+    ok(document.documentElement.classList.contains("is-stale"), "stale feed: the page is marked stale");
+    HG.store.age = realAge;
+    HG.shell.tick();
+    ok(!/stale/i.test(pillText()), "fresh feed: the stale pill clears");
+    ok(!document.documentElement.classList.contains("is-stale"), "fresh feed: stale mark cleared");
+
+    // (d) a 9th held process is not silently dropped from the flow
+    var many = fresh(HG.SAMPLE);
+    many.processes = [];
+    for (var i = 0; i < 10; i++) many.processes.push(proc(300 + i, "job" + i, 0.2, i % 2 ? "paused" : "slowed"));
+    window.heat.update(many);
+    await wait(20);
+    eq(live('[data-node="proc"]').length, 8, "10 held: 8 source nodes");
+    ok(/\+2 held/.test(document.querySelector('[data-node="rest"]').textContent), "10 held: rest of Mac shows +2 held");
+
+    // (g) guard-log relative times refresh (at most every 10 s)
+    var old = fresh(HG.SAMPLE);
+    old.events = [{ t: old.t - 80000, text: "an old event", kind: "info" }];
+    window.heat.update(old);
+    await wait(20);
+    var lt = function () { return document.querySelector(".glog li .l-t").textContent; };
+    var before = lt();
+    var realNow = HG.store.now;
+    HG.store.now = function () { return realNow() + 7300; };
+    var same = HG.clone(old);
+    window.heat.update(same);
+    var after = lt();
+    HG.store.now = realNow;
+    ok(before !== after, "guard log relative time refreshed (" + before + " → " + after + ")");
+
+    // ---------- tabs ----------
+    var ids = HG.tabs.list().map(function (t) { return t.id; }).join(",");
+    eq(ids, "flow,processes,history,rules,log", "tab order");
+
+    // PROCESSES: capped rows on a crowded Mac
+    window.heat.update(fresh(HG.SAMPLES.crowded));
+    HG.tabs.show("processes");
+    await wait(30);
+    var n = rowsOf().length;
+    ok(n > 0 && n <= 120, "crowded: processes table renders ≤ 120 rows (got " + n + ")");
+    ok(document.querySelector(".proc-view").textContent.indexOf(String(HG.SAMPLES.crowded.processes.length)) >= 0, "crowded: says how many processes there are");
+    eq(document.querySelector('.tab[data-tab="processes"] .badge').textContent, String(HG.SAMPLES.crowded.processes.length), "PROCESSES tab badge counts every process");
+    noJunk("processes crowded");
+
+    // filter "paused" shows exactly the paused ones (held sample), via the FLOW chip event
+    window.heat.update(fresh(HG.SAMPLES.held));
+    HG.emit("filter", "paused");
+    await wait(30);
+    var wantPaused = HG.SAMPLES.held.processes.filter(function (p) { return p.status === "paused"; }).map(function (p) { return p.pid; }).sort();
+    eq(JSON.stringify(pidsOf().sort()), JSON.stringify(wantPaused), "filter paused shows exactly the paused processes");
+    ok(rowsOf().some(function (r) { return r.getAttribute("data-pid") === "80312" && /by you/.test(r.textContent); }), "manual hold is marked by you");
+    // filter chips by click
+    document.querySelector('.proc-view .fchip[data-status="slowed"]').click();
+    await wait(20);
+    eq(JSON.stringify(pidsOf()), "[90412]", "slowed chip shows the slowed one");
+    document.querySelector('.proc-view .fchip[data-status="all"]').click();
+    await wait(20);
+    // search
+    var search = document.querySelector(".proc-view input.proc-search");
+    search.value = "ffmpeg";
+    search.dispatchEvent(new Event("input"));
+    await wait(140);
+    ok(rowsOf().length >= 1 && rowsOf().every(function (r) { return /ffmpeg/.test(r.textContent); }), "search narrows to ffmpeg");
+    search.value = "";
+    search.dispatchEvent(new Event("input"));
+    await wait(140);
+    // sort by name
+    document.querySelector('.proc-view th[data-sort="name"]').click();
+    await wait(20);
+    var names = rowsOf().slice(0, 20).map(function (r) { return r.querySelector(".n-name").textContent.toLowerCase(); });
+    var sorted = names.slice().sort(function (a, b) { return a.localeCompare(b); });
+    ok(JSON.stringify(names) === JSON.stringify(sorted) || JSON.stringify(names) === JSON.stringify(sorted.slice().reverse()), "sorting by name orders the rows");
+    document.querySelector('.proc-view th[data-sort="watts"]').click();
+    await wait(20);
+
+    // row actions: pause asks first, never touch sends exclude
+    window.heat.update(fresh(HG.SAMPLE));
+    await wait(20);
+    var spy = spySend();
+    var row = function () { return document.querySelector('.proc-view tr.prow[data-pid="76107"]'); };
+    var pbtn = function () { return row().querySelector('button[data-cmd="pause"]'); };
+    pbtn().click();
+    eq(spy.sent.length, 0, "table: first pause click only asks");
+    ok(/yes/i.test(pbtn().textContent), "table: pause button asks for a confirm inline");
+    pbtn().click();
+    ok(spy.sent.length === 1 && spy.sent[0].cmd === "pause" && spy.sent[0].pid === 76107, "table: second click sends {cmd:'pause', pid}");
+    row().querySelector('button[data-cmd="slow"]').click();
+    ok(spy.sent[1] && spy.sent[1].cmd === "slow" && spy.sent[1].pid === 76107, "table: slow sends {cmd:'slow', pid}");
+    var tableStart = HG.store.get().processes.filter(function (q) { return q.pid === 76107; })[0].started;
+    ok(typeof tableStart === "number" && spy.sent[0].started === tableStart && spy.sent[1].started === tableStart,
+      "table: pause and slow carry the start time shown");
+    row().querySelector('button[data-cmd="exclude"]').click();
+    ok(spy.sent[2] && spy.sent[2].cmd === "exclude" && spy.sent[2].name === "python3.11", "table: never touch sends {cmd:'exclude', name}");
+    spy.restore();
+
+    // injection on the table
+    window.__pwned = 0;
+    var evil = fresh(HG.SAMPLE);
+    var e0 = evil.processes[0];
+    e0.name = '<img src=x onerror="window.__pwned=1">';
+    e0.cmd = '"><script>window.__pwned=2<\/script>';
+    e0.project = '<svg onload="window.__pwned=4">';
+    e0.why = '<b onmouseover="window.__pwned=5">why</b>';
+    window.heat.update(evil);
+    await wait(40);
+    eq(window.__pwned, 0, "table injection: no handler ran");
+    eq(app.querySelectorAll("img, script, svg[onload], b[onmouseover], [onerror]").length, 0, "table injection: no injected elements");
+    ok(app.textContent.indexOf('<img src=x onerror="window.__pwned=1">') >= 0, "table injection: name shown literally");
+    window.heat.update(off);
+    await wait(20);
+    noJunk("processes guard-off");
+
+    // HISTORY: asks the app, draws what comes back, marks guard actions
+    window.heat.update(fresh(HG.SAMPLE));
+    spy = spySend();
+    HG.tabs.show("history");
+    await wait(20);
+    ok(spy.sent.some(function (c) { return c.cmd === "history" && c.hours === 1; }), "history asks for 1 h on open");
+    var t1 = HG.store.now(), rows = [];
+    for (var k = 0; k < 120; k++) {
+      rows.push({ t: t1 - 3600 + k * 30, level: k >= 60 && k < 70 ? 2 : k >= 50 && k < 80 ? 1 : 0, pressure: 1,
+        chip: 70 + (k % 7), battery: k === 100 ? 36.04 : 30 + (k % 10) / 10, systemW: 10 + (k % 5), topName: "python3.11", topW: 3.1,
+        eased: k >= 50 && k < 60 ? 1 : 0, paused: k >= 60 && k < 70 ? 2 : 0 });
+    }
+    window.heat.history({ hours: 1, rows: rows, events: [{ t: t1 - 1200, text: "PAUSE: battery 40.1 °C", kind: "pause" }] });
+    await wait(40);
+    var chart = document.querySelector(".hist-view .hist-chart");
+    ok(!!chart && !!chart.querySelector("canvas"), "history draws on a canvas");
+    eq(chart.getAttribute("data-rows"), "120", "history plotted every row");
+    ok(+chart.getAttribute("data-markers") > 0, "history marks where the guard slowed or paused");
+    ok(/36\.0 °C/.test(document.querySelector(".hist-view").textContent), "history summary shows the hottest battery");
+    // hover readout
+    var cv = chart.querySelector("canvas.hist-over") || chart.querySelector("canvas");
+    var rect = cv.getBoundingClientRect();
+    cv.dispatchEvent(new PointerEvent("pointermove", { clientX: rect.left + rect.width * 0.5, clientY: rect.top + rect.height * 0.3, bubbles: true }));
+    await wait(80);
+    var tip = document.querySelector(".hist-view .hist-tip");
+    ok(tip && !tip.hidden && /°C/.test(tip.textContent) && /W/.test(tip.textContent), "history hover readout shows the values");
+    document.querySelector('.hist-view [data-hours="168"]').click();
+    ok(spy.sent.some(function (c) { return c.cmd === "history" && c.hours === 168; }), "7 d asks for 168 hours");
+    spy.restore();
+    window.heat.history({ hours: 168, rows: [], events: [] });
+    await wait(30);
+    noJunk("history empty");
+
+    // RULES: a sentence and a live gauge for each rule
+    window.heat.update(fresh(HG.SAMPLE));
+    HG.tabs.show("rules");
+    await wait(30);
+    var rules = document.querySelectorAll(".rules-view .rule");
+    ok(rules.length >= 6, "rules: at least six rules (got " + rules.length + ")");
+    ["battery", "chip", "pressure", "cpu", "roots", "protected"].forEach(function (r) {
+      ok(!!document.querySelector('.rules-view .rule[data-rule="' + r + '"] [data-gauge]'), "rules: " + r + " has a gauge");
+    });
+    eq(document.querySelector('.rules-view [data-rule="battery"] [data-gauge]').getAttribute("data-value"), "30.4", "rules: battery gauge reads the live value");
+    ok(/37 °C/.test(document.querySelector('.rules-view [data-rule="battery"]').textContent), "rules: battery sentence names 37 °C");
+    // macOS's hard throttling pauses work only on two checks in a row and with something really hot
+    var prText = function () { return document.querySelector('.rules-view [data-rule="pressure"]').textContent; };
+    ok(/two checks in a row/.test(prText()) && /85 °C/.test(prText()) && /35 °C/.test(prText()) && !/whatever the temperatures/.test(prText()),
+      "rules: the throttling sentence says it needs two checks and real heat (chip 85 °C or battery 35 °C)");
+    var pcm = fresh(HG.SAMPLE); pcm.limits.pressureChipMin = 80;
+    window.heat.update(pcm);
+    await wait(20);
+    ok(/80 °C/.test(prText()), "rules: the throttling sentence follows pressureChipMin from the snapshot");
+    window.heat.update(off);
+    await wait(20);
+    noJunk("rules guard-off");
+    ok(!/-1\b/.test(document.querySelector(".rules-view").textContent), "rules: unknown pressure isn't shown as -1");
+
+    // LOG: newest first, filter by kind
+    window.heat.update(fresh(HG.SAMPLES.held));
+    HG.tabs.show("log");
+    await wait(30);
+    var lrows = document.querySelectorAll(".log-view li.lrow");
+    ok(lrows.length >= HG.SAMPLES.held.events.length, "log shows every event (" + lrows.length + ")");
+    var ts = Array.prototype.map.call(lrows, function (r) { return +r.getAttribute("data-t"); });
+    ok(ts.every(function (t, i) { return !i || ts[i - 1] >= t; }), "log is newest first");
+    document.querySelector('.log-view .fchip[data-kind="manual"]').click();
+    await wait(20);
+    lrows = document.querySelectorAll(".log-view li.lrow");
+    ok(lrows.length >= 1 && Array.prototype.every.call(lrows, function (r) { return r.getAttribute("data-kind") === "manual"; }), "log filter shows only that kind");
+    document.querySelector('.log-view .fchip[data-kind="all"]').click();
+    noJunk("log");
+
+    // DRILL: a pretend hot spell over the live snapshot
+    HG.tabs.show("flow");
+    window.heat.update(fresh(HG.SAMPLE));
+    var drillT0 = clock;
+    spy = spySend();
+    var dclock = 0, levels = [], st = {};
+    HG.drill.start({ at: 0, clock: function () { return dclock; } });
+    ok(HG.drill.active(), "drill starts");
+    ok(/nothing is really paused/i.test(document.querySelector(".drill-banner").textContent), "drill banner says nothing is really paused");
+    ok(!document.querySelector(".drill-banner").hidden, "drill banner is visible");
+    for (dclock = 0; dclock <= 74; dclock++) {
+      window.heat.update(next(HG.SAMPLE));
+      var g = HG.store.get();
+      levels.push(g.guard.levelName);
+      if (dclock === 30) st.ease = g.processes.filter(function (p) { return p.pid === 76107 || p.pid === 80312; }).map(function (p) { return p.status; }).join();
+      if (dclock === 48) {
+        st.pause = g.processes.filter(function (p) { return p.pid === 76107 || p.pid === 80312; }).map(function (p) { return p.status; }).join();
+        st.node = g.processes.filter(function (p) { return p.pid === 81544; })[0].status;
+        st.drill = g.drill;
+        st.rawBattery = HG.store.raw().sensors.battery;
+        st.battery = g.sensors.battery;
+      }
+    }
+    var seq = levels.filter(function (l, i) { return !i || levels[i - 1] !== l; }).join(">");
+    eq(seq, "OK>EASE>PAUSE>OK", "drill goes OK → EASE → PAUSE → OK");
+    var easeAt = levels.indexOf("EASE"), pauseAt = levels.indexOf("PAUSE"), okAt = levels.lastIndexOf("PAUSE") + 1;
+    ok(easeAt >= 15 && easeAt <= 23, "drill eases at ~20 s (" + easeAt + ")");
+    ok(pauseAt >= 36 && pauseAt <= 44, "drill pauses at ~40 s (" + pauseAt + ")");
+    ok(okAt >= 60 && okAt <= 68, "drill resumes at ~65 s (" + okAt + ")");
+    eq(st.ease, "slowed,slowed", "drill: the top two project processes are slowed at EASE");
+    eq(st.pause, "paused,paused", "drill: the top two project processes are paused at PAUSE");
+    eq(st.node, "watched", "drill: other project work is left alone");
+    ok(st.drill === true && st.battery > 40 && st.rawBattery < 35, "drill: pretend battery over the raw one, marked drill");
+    ok(!spy.sent.some(function (c) { return c.cmd === "pause" || c.cmd === "slow" || c.cmd === "resume"; }), "drill never sends pause, slow or resume");
+    dclock = 76;
+    window.heat.update(next(HG.SAMPLE));
+    ok(!HG.drill.active(), "drill ends by itself after 75 s");
+    eq(HG.snapshotFilters(), 0, "no snapshot filter left after the drill ends by itself");
+    HG.drill.start({ at: 45 });
+    window.heat.update(next(HG.SAMPLE));
+    eq(HG.store.get().guard.levelName, "PAUSE", "drill can jump to 45 s (PAUSE)");
+    HG.tabs.show("log");
+    await wait(20);
+    ok(document.querySelectorAll(".log-view li.lrow.is-drill").length >= 2, "log shows the drill's pretend events while it runs");
+    // during the drill nothing real can be changed from the header either
+    var spy2 = spySend();
+    document.querySelector('.snooze-wrap .menu [data-min="15"]').click();
+    document.querySelector('.snooze').click();
+    Array.prototype.forEach.call(document.querySelectorAll(".top .icon-btn"), function (b) { b.click(); });
+    ok(!spy2.sent.some(function (c) { return c.cmd === "snooze" || c.cmd === "open"; }), "drill: snooze and open send nothing");
+    ok(document.querySelector(".snooze").disabled && Array.prototype.every.call(document.querySelectorAll(".top .icon-btn"), function (b) { return b.disabled; }), "drill: snooze and open are disabled");
+    ok(/drill|pretend/i.test(document.querySelector(".snooze").title), "drill: the disabled snooze says why");
+    ok(/pretend/i.test(document.querySelector(".statusbar").textContent), "drill: the status bar says the readings are pretend");
+    spy2.restore();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await wait(20);
+    eq(HG.snapshotFilters(), 0, "no snapshot filter left after Esc");
+    ok(!document.querySelector(".snooze").disabled, "after the drill snooze works again");
+    eq(document.querySelectorAll(".log-view li.lrow.is-drill").length, 0, "log drops the drill's events when it ends");
+    HG.tabs.show("flow");
+    ok(!HG.drill.active(), "Esc exits the drill");
+    var after = HG.store.get();
+    ok(after.drill !== true && after.guard.levelName === "OK", "after the drill the real snapshot is back");
+    ok(!after.events.some(function (e) { return e.drill; }), "after the drill no pretend events remain");
+    var drillPts = HG.store.series().filter(function (p) { return p.t > drillT0; });
+    ok(drillPts.length > 60 && !drillPts.some(function (p) { return p.battery !== 30.4 || p.raw; }), "after the drill the sparklines hold real readings only (" + drillPts.length + " points)");
+    ok(document.querySelector(".drill-banner").hidden, "drill banner hidden after exit");
+    spy.restore();
+
+    // the flow inspector checks the drill itself, not just the button state
+    HG.tabs.show("flow");
+    window.heat.update(fresh(HG.SAMPLE));
+    HG.drill.start({ at: 5 });
+    window.heat.update(next(HG.SAMPLE));
+    live('[data-node="proc"][data-pid="76107"]')[0].click();
+    await wait(20);
+    var spy3 = spySend();
+    Array.prototype.forEach.call(document.querySelectorAll(".insp .act"), function (b) { b.disabled = false; b.click(); b.disabled = false; b.click(); });
+    ok(!spy3.sent.some(function (c) { return c.cmd === "pause" || c.cmd === "slow" || c.cmd === "resume" || c.cmd === "exclude"; }), "drill: inspector buttons send nothing even if enabled");
+    spy3.restore();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    HG.drill.stop();
+    eq(HG.snapshotFilters(), 0, "no snapshot filter left after stop()");
+
+    // hostile status and kind strings never reach a class name or a lookup
+    var hs = fresh(HG.SAMPLE);
+    hs.processes[0].status = "constructor";
+    hs.processes[1].status = "toString";
+    hs.processes[2].status = "__proto__";
+    hs.events.push({ t: hs.t, kind: "constructor", text: "k1" }, { t: hs.t - 1, kind: "__proto__", text: "k2" }, { t: hs.t - 2, kind: "toString", text: "k3" });
+    window.heat.update(hs);
+    eq(HG.store.get().processes.filter(function (p) { return p.status === "constructor" || p.status === "toString" || p.status === "__proto__"; }).length, 0, "hostile statuses become idle");
+    ["flow", "processes", "rules", "log"].forEach(function (t) {
+      HG.tabs.show(t);
+      var bad = document.querySelectorAll('[class*="undefined"], [class*="function"], [class*="native"]').length;
+      eq(bad, 0, "hostile status/kind: no junk class names on " + t);
+      noJunk("hostile status/kind on " + t);
+    });
+    HG.tabs.show("flow");
+
+    // memory: 10,000 updates keep the DOM steady and the log capped
+    var ids5 = ["flow", "processes", "history", "rules", "log"];
+    var base = HG.clone(HG.SAMPLE), clk = clock + 1000;
+    function churn(i) {
+      var s = HG.clone(base);
+      s.t = clk + i;
+      s.events = s.events.concat([{ t: s.t, text: "event " + i, kind: i % 3 ? "info" : "guard" }]).slice(-200);
+      s.processes[0].watts = 2 + (i % 10) / 10;
+      return s;
+    }
+    HG.tabs.show("log");
+    var j = 0;
+    for (; j < 1000; j++) window.heat.update(churn(j));
+    await wait(400);
+    var n0 = domCount();
+    for (var round = 0; round < 10; round++) {
+      HG.tabs.show(ids5[(round + 1) % 5]);
+      for (var q = 0; q < 900; q++, j++) window.heat.update(churn(j));
+      await wait(15);
+    }
+    HG.tabs.show("log");
+    for (; j < 11000; j++) window.heat.update(churn(j));
+    await wait(400);
+    var n1 = domCount();
+    ok(Math.abs(n1 - n0) <= n0 * 0.05, "10,000 updates: DOM node count steady (" + n0 + " → " + n1 + ")");
+    ok(HG.log.size() <= 500, "10,000 updates: log keeps at most 500 events (" + HG.log.size() + ")");
+    ok(document.querySelectorAll(".log-view li.lrow").length <= 500, "log renders at most 500 rows");
+    ok(HG.store.series().length <= 600, "series stays capped");
+
+    // perf mode exists
+    ok(HG.perf && typeof HG.perf.start === "function", "perf mode available (?perf=1)");
+  }
+
+  /* ---------- Task 9: the window's own cost ---------- */
+  var APP_PIDS = [91001, 91002, 91003, 91004];
+  function withApp(s, pids) {
+    function own(pid, name, watts, cpu) {
+      return proc(pid, name, watts, "protected", { cpu: cpu, pcore: 40, folder: "/", project: null, canPause: false,
+        why: "heat itself, never touched", started: HG.SAMPLE.t - 300 });
+    }
+    s.processes = s.processes.concat([own(91001, "Heat", 0.11, 3.1), own(91002, "com.apple.WebKit.GPU", 0.4, 12),
+      own(91003, "com.apple.WebKit.WebContent", 0.18, 5.2), own(91004, "com.apple.WebKit.Networking", 0, 0)]);
+    s.processes.sort(function (a, b) { return b.watts - a.watts; });
+    s.self = { appWatts: 0.69, appCPU: 20.3, guardWatts: 0.002, guardCPU: 0.03 };
+    if (pids) s.self.pids = pids;
+    return s;
+  }
+  function srcNodes() { return live('[data-node="proc"]'); }
+  function srcNames() { return srcNodes().map(function (n) { return n.querySelector(".src-name").textContent; }); }
+  function longestTransition(el) {
+    return Math.max.apply(null, getComputedStyle(el).transitionDuration.split(",").map(parseFloat));
+  }
+
+  async function task9() {
+    HG.tabs.show("flow");
+    window.heat.focus(false);
+    await wait(20);
+
+    // "this window": Heat and its WebKit helpers are one source on FLOW, with their summed watts
+    window.heat.update(withApp(fresh(HG.SAMPLE), APP_PIDS));
+    await wait(20);
+    var names = srcNames();
+    ok(names.indexOf("this window") >= 0, "FLOW shows the app's own processes as one 'this window' source (" + names.join(", ") + ")");
+    ok(!names.some(function (n) { return /^com\.apple\.WebKit|^Heat$/.test(n); }), "no separate Heat or WebKit sources on FLOW");
+    var me = srcNodes().filter(function (n) { return n.querySelector(".src-name").textContent === "this window"; })[0];
+    eq(me && me.querySelector(".src-w").textContent, "0.69 W", "'this window' carries the summed watts");
+    eq(me && me.querySelector(".pill").textContent, "protected", "'this window' is marked as never touched");
+    eq(me && me.querySelector(".src-proj").textContent, "Heat + 3", "'this window' says what it is made of");
+    ok(me && me.querySelector(".src-proj").scrollWidth <= me.querySelector(".src-proj").clientWidth + 1, "... without being cut off");
+    ok(me && /Heat and 3 helpers/.test(me.title), "... and its tooltip counts them (" + (me && me.title) + ")");
+    var snap9 = HG.store.get();
+    var prot = snap9.processes.filter(function (p) { return p.status === "protected"; }).length;
+    eq(document.querySelector('.fchip[data-status="protected"] .badge').textContent, String(prot), "the status chips still count every process");
+    var restTxt = document.querySelector('[data-node="rest"] .src-proj').textContent;
+    var m9 = /(\d+) other processes/.exec(restTxt);
+    eq(m9 && +m9[1], snap9.processes.length - (srcNodes().length - 1) - APP_PIDS.length, "rest of Mac counts the window's own processes as shown");
+    if (me) me.click();
+    await wait(20);
+    var iname = document.querySelector(".insp:not([hidden]) .i-name"), icmd = document.querySelector(".insp:not([hidden]) .i-cmd");
+    ok(!!(iname && /this window/.test(iname.textContent) && /com\.apple\.WebKit\.GPU/.test(icmd.textContent)),
+      "its inspector lists the processes it groups");
+    ok(!!iname && document.querySelectorAll(".insp .act:not([disabled])").length === 0, "nothing can be slowed or paused from it");
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    HG.tabs.show("processes");
+    await wait(30);
+    ok(pidsOf().indexOf(91002) >= 0 && pidsOf().indexOf(91001) >= 0, "PROCESSES still lists Heat and each helper");
+    HG.tabs.show("flow");
+    await wait(20);
+    // without self.pids (the browser demo, an older app) nothing is grouped
+    window.heat.update(withApp(fresh(HG.SAMPLE), null));
+    await wait(20);
+    ok(srcNames().indexOf("this window") < 0 && srcNames().indexOf("com.apple.WebKit.GPU") >= 0, "without self.pids the helpers show one by one");
+    // junk in self.pids is ignored
+    window.heat.update(withApp(fresh(HG.SAMPLE), ["91002", null, {}, -1]));
+    await wait(20);
+    ok(srcNames().indexOf("this window") < 0, "self.pids that aren't pids group nothing");
+    noJunk("this window");
+
+    // the tank's colour fades (≥ 250 ms) when the heat tone changes, and only then
+    var calm = fresh(HG.SAMPLE);
+    calm.sensors.battery = 30.4;
+    window.heat.update(calm);
+    await wait(30);
+    var fill = document.querySelector(".tank-fill"), ptr = document.querySelector(".tank-ptr");
+    var same = next(calm);
+    same.sensors.battery = 31.2;
+    window.heat.update(same);
+    ok(longestTransition(fill) === 0 && longestTransition(ptr) === 0, "same heat tone: the tank snaps (no per-second fade)");
+    var warm = next(same);
+    warm.sensors.battery = 38.2;
+    window.heat.update(warm);
+    ok(longestTransition(fill) >= 0.25 && longestTransition(ptr) >= 0.25,
+      "heat tone change: the tank fill and pointer fade (" + longestTransition(fill) + " s)");
+    eq(getComputedStyle(fill).transitionProperty.indexOf("fill") >= 0, true, "the fade is on the colour");
+    await wait(700);
+    ok(longestTransition(fill) === 0 && longestTransition(ptr) === 0, "after the fade the tank has no transition again");
+    window.heat.update(next(calm));
+    await wait(20);
+
+    // unfocused: nothing animates; the drawing sits on its own layer, so the
+    // per-second changes around it don't repaint it
+    window.heat.focus(false);
+    await wait(20);
+    var running = document.getAnimations ? document.getAnimations().filter(function (a) {
+      return a.playState === "running" && !(window.CSSTransition && a instanceof CSSTransition);
+    }).length : 0;
+    eq(running, 0, "unfocused: no CSS animation is running");
+    ok(getComputedStyle(document.querySelector(".flow-svg")).willChange.indexOf("transform") >= 0,
+      "the flow drawing has its own layer");
+    window.heat.focus(true);
+  }
+
+  run().then(function () {
+    document.getElementById("out").textContent = log.join("\n");
+    document.title = failures.length ? "FAIL: " + failures.join(" | ") : "PASS";
+  }, function (err) {
+    document.getElementById("out").textContent = log.join("\n") + "\n" + String(err && err.stack || err);
+    document.title = "FAIL: " + (err && err.message || err);
+  });
+})();
+</script>
+</body>
+</html>
