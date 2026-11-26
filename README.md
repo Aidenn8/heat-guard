@@ -9,6 +9,9 @@ is coming from.
 
 *The drill: a pretend hot spell, sped up 3.5×, playing over the app's demo data. Nothing is really paused.*
 
+**Try the console in your browser:** [aidenn8.github.io/heat-guard](https://aidenn8.github.io/heat-guard/)
+runs the same page on demo data, Drill button included. It can't see your Mac; that takes the app.
+
 ## Why
 
 - **The battery is what heat wears out.** A lithium-ion battery loses capacity faster the hotter it
