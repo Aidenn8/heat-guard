@@ -192,7 +192,7 @@ check "demo: snapshot exits 0 with a PNG over 50 KB" 'rc0 demo && [ "$(stat -f %
 check "demo: the page shows the simulator's sample, labelled as demo data" 'grep -qi "demo data" "$T/demo.txt" && grep -q "tidepool" "$T/demo.txt"'
 check "demo: no process of this Mac is read" '! grep -q "this window: " "$T/demo.err"'
 shot demodrill --demo --drill 41
-check "demo: --drill plays the drill over the simulator (stage 3, pause)" 'rc0 demodrill && grep -qi "3 / 5 · pause" "$T/demodrill.txt"'
+check "demo: --drill plays the drill over the simulator (stage 3, pause)" 'rc0 demodrill && grep -qi "3/5 pause" "$T/demodrill.txt"'
 check "no guard: nothing is written to HEAT_HOME (demo commands included)" '[ -z "$(ls -A "$HEAT_HOME")" ]'
 
 # 2c. Recordings, off-screen like the snapshots: frames are taken on a timer and placed by the time they

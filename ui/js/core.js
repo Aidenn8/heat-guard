@@ -50,13 +50,6 @@
     });
     return el;
   };
-  var SVGNS = "http://www.w3.org/2000/svg";
-  HG.s = function (tag, attrs, parent) {
-    var el = document.createElementNS(SVGNS, tag);
-    if (attrs) for (var k in attrs) if (attrs[k] != null) el.setAttribute(k, attrs[k]);
-    if (parent) parent.appendChild(el);
-    return el;
-  };
   /* set text only when it changed (keeps style/layout work down) */
   HG.text = function (el, value) {
     value = String(value);
@@ -314,7 +307,7 @@
   document.addEventListener("visibilitychange", visibilityChanged);
 
   /* ---------- the one animation loop ----------
-     Runs at 20 fps, and only while the window is visible AND focused. When the
+     Runs at 10 fps, and only while the window is visible AND focused. When the
      window sits visible in the background, or is hidden, the loop stops and
      the last frame stays on screen (the stills read as flow on their own).
      It wakes about once per frame it draws, not on every display refresh: a
@@ -323,7 +316,7 @@
   var rafId = 0, timerId = 0, lastFrame = 0;
   var reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)");
   var anim = (HG.anim = {
-    fps: 20,
+    fps: 10,
     focused: true,
     running: false,
     reducedMotion: !!(reduced && reduced.matches),

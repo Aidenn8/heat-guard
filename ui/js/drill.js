@@ -246,40 +246,59 @@
     if (e.key === "Escape" && D) end(false);
   }
 
-  /* ---------- the banner: unmistakably pretend, always on screen ---------- */
+  /* ---------- the banner: unmistakably pretend, always on screen ----------
+     One line on the grid (tag, stage, a track of the 75 seconds coloured by
+     what the guard does there, the clock, exit), and the stage's caption. */
   var B = null;
   function buildBanner() {
     var el = HG.shell && HG.shell.banner && HG.shell.banner();
     if (!el) { B = null; return; }
     el.textContent = "";
-    B = { el: el };
-    var exit = h("button", { "class": "db-exit", type: "button", title: "Back to the real readings (Esc)" }, [h("span", { text: "Exit drill" }), h("kbd", { text: "esc" })]);
-    exit.addEventListener("click", function () { end(false); });
-    B.ticks = h("div", { "class": "db-track" }, [
-      h("i", { "class": "db-zone z-warm", style: "left:0;width:" + (20 / LENGTH * 100) + "%" }),
-      h("i", { "class": "db-zone z-ease", style: "left:" + (20 / LENGTH * 100) + "%;width:" + (20 / LENGTH * 100) + "%" }),
-      h("i", { "class": "db-zone z-pause", style: "left:" + (40 / LENGTH * 100) + "%;width:" + (25 / LENGTH * 100) + "%" }),
-      h("i", { "class": "db-zone z-ok", style: "left:" + (65 / LENGTH * 100) + "%;right:0" }),
-      B.head = h("b", { "class": "db-head" })
-    ]);
-    el.appendChild(h("div", { "class": "db-tag" }, [h("span", { "class": "db-word", text: "Drill" }), h("span", { "class": "db-sub", text: "pretend · nothing is really paused" })]));
-    el.appendChild(B.stepEl = h("span", { "class": "db-step" }));
-    el.appendChild(B.cap = h("span", { "class": "db-cap" }));
-    el.appendChild(h("div", { "class": "db-time" }, [B.ticks, B.clock = h("span", { "class": "db-clock" })]));
-    el.appendChild(exit);
+    B = { el: el, st: {} };
+    el.appendChild(B.line = h("div", { "class": "banner-line" }));
+    el.appendChild(B.cap = h("div", { "class": "db-cap gl tone-text" }));
+    B.line.addEventListener("click", function (e) { if (e.target.closest(".db-exit")) end(false); });
     el.hidden = false;
   }
   function mmss(s) { s = Math.max(0, Math.floor(s)); return Math.floor(s / 60) + ":" + (s % 60 < 10 ? "0" : "") + (s % 60); }
+  var ZONES = [[20, "tone-amber dimmed"], [40, "tone-amber"], [65, "tone-red"], [LENGTH, "tone-green"]];
   function banner() {
     if (!D || !B) return;
-    var tau = Math.min(LENGTH, elapsed());
+    var G = HG.grid, tau = Math.min(LENGTH, elapsed());
     var st = D.stage || stage(D.mem, tau);
-    HG.text(B.stepEl, st[0] + " / 5 · " + st[1]);
     HG.attr(B.el, "data-stage", String(st[0]));
+    var C = G.cols(B.line.clientWidth);
+    if (C >= 40) {
+      var b = new G.Buf(C, 1), x = 0;
+      x = b.put(x, 0, " DRILL ", "rv-amber db-word");
+      x = b.put(x + 2, 0, "pretend · nothing is really paused", "tone-amber db-sub");
+      var stepTone = st[0] === 2 ? "tone-amber" : st[0] === 3 || st[0] === 4 ? "tone-red" : st[0] === 5 ? "tone-green" : "tone-amber";
+      x = b.put(x + 4, 0, st[0] + "/5 ", "tone-dim db-step");
+      x = b.put(x, 0, st[1].toUpperCase(), stepTone + " db-step");
+      var exit = G.group("button", "db-exit", { title: "Back to the real readings (Esc)" });
+      var ex = "[exit drill · esc]", clock = mmss(tau) + " / " + mmss(LENGTH);
+      var right = C - G.width(ex);
+      b.put(right, 0, "[", "tone-dim", { g: exit });
+      b.put(right + 1, 0, "exit drill · esc", "tone-amber", { g: exit });
+      b.put(C - 1, 0, "]", "tone-dim", { g: exit });
+      var cx = right - 3 - G.width(clock);
+      b.put(cx, 0, clock, "tone-text db-clock");
+      var tw = Math.min(40, cx - 3 - (x + 4));
+      if (tw >= 10) {
+        var tx = cx - 2 - tw - 2;
+        b.put(tx, 0, "▕", "tone-dim");
+        for (var i = 0; i < tw; i++) {
+          var t = (i + 0.5) / tw * LENGTH, z = ZONES.filter(function (zz) { return t < zz[0]; })[0] || ZONES[3];
+          b.set(tx + 1 + i, 0, t <= tau ? "█" : "░", z[1] + (t <= tau ? " db-done" : " db-todo"));
+        }
+        b.put(tx + 1 + tw, 0, "▏", "tone-dim");
+      }
+      G.paint(B.line, b, B.st);
+    }
     if (B.capText !== st[2]) {
       var first = B.capText == null;
       B.capText = st[2];
-      B.cap.textContent = st[2];
+      B.cap.textContent = " " + st[2];
       if (first) { B.cap.style.transition = "none"; B.cap.classList.add("is-in"); void B.cap.offsetWidth; B.cap.style.transition = ""; }
       else {
         B.cap.classList.remove("is-in");
@@ -287,8 +306,6 @@
         B.cap.classList.add("is-in");
       }
     }
-    B.head.style.left = (tau / LENGTH * 100).toFixed(2) + "%";
-    HG.text(B.clock, mmss(tau) + " / " + mmss(LENGTH));
   }
 
   HG.drill = {

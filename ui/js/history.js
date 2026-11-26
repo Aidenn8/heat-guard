@@ -1,55 +1,45 @@
-/* HISTORY: battery, chip and whole-Mac power over 1 h / 6 h / 24 h / 7 d.
-   Three small charts on one time axis (each with its own scale; never two
-   scales on one chart), the limits drawn as bands, and a guard lane under
-   them showing when it slowed or paused work. The data comes from the app's
-   log: {cmd:"history", hours} → window.heat.history({hours, rows, events}).
-   Drawn on two canvases: the base redraws only when data or size changes,
-   the overlay (crosshair) on hover. */
+/* HISTORY: battery, chip and whole-Mac power over 1 h / 6 h / 24 h / 7 d, as
+   a text chart: one column of block characters per slice of time (▁▂▃▄▅▆▇█
+   for the top of each), the guard's limits drawn as ┄ lines, and a guard lane
+   under the charts showing when it slowed or paused work. Each chart has its
+   own scale; they share the time axis. The data comes from the app's log:
+   {cmd:"history", hours} → window.heat.history({hours, rows, events}).
+   Hovering puts a │ cursor on the nearest reading with its values beside it. */
 (function () {
   "use strict";
-  var HG = window.HG, fmt = HG.fmt, h = HG.h, num = HG.num;
+  var HG = window.HG, fmt = HG.fmt, h = HG.h, num = HG.num, G = HG.grid;
   var RANGES = [[1, "1 h"], [6, "6 h"], [24, "24 h"], [168, "7 d"]];
-  var C = {
-    surface: "#0b100c", grid: "#18221b", axis: "#26332a", text: "#6a7862", textHi: "#98a691", bright: "#e6f0e1",
-    battery: "#7fd39a", chip: "#7fd39a", system: "#b9c7b4",
-    green: [92, 240, 140], amber: [255, 181, 71], red: [255, 74, 104], cyan: [70, 212, 228], orange: [255, 136, 64]
-  };
-  function rgba(c, a) { return "rgba(" + c[0] + "," + c[1] + "," + c[2] + "," + a + ")"; }
-  var FONT = '10px ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace';
+  var BLOCKS = "▁▂▃▄▅▆▇█";
 
   var state = { hours: 1, table: false };
   var cache = null;   /* the last answer, shown at once when the tab opens again */
   var V = null;
 
   function mount(el) {
-    V = { el: el, data: null, hover: null, want: state.hours };
-    V.range = h("span", { "class": "hist-range", role: "group", "aria-label": "Time range" }, RANGES.map(function (r) {
-      return h("button", { "class": "fchip", type: "button", "data-hours": String(r[0]) }, r[1]);
-    }));
-    V.status = h("span", { "class": "micro hist-status" });
-    V.tableBtn = h("button", { "class": "chipbtn hist-tablebtn", type: "button", "aria-pressed": "false", title: "Show the same readings as a table" }, "Table");
-    var head = h("div", { "class": "sec-head" }, [
-      h("span", { "class": "sec-title", text: "History" }), V.range, h("span", { "class": "sec-fill" }), V.status, V.tableBtn
-    ]);
-    V.sum = h("div", { "class": "hist-sum panel" });
-    V.base = h("canvas", { "class": "hist-base", "aria-hidden": "true" });
-    V.over = h("canvas", { "class": "hist-over", "aria-hidden": "true" });
+    G.ready();
+    V = { el: el, data: null, hover: null, want: state.hours, headSt: {}, sumSt: {}, chartSt: {}, tipSt: {}, tableSt: {}, C: 0, R: 0 };
+    V.root = h("section", { "class": "hist-view gview" });
+    V.host = h("div", { "class": "ghost" });
+    V.head = h("div", { "class": "hist-head" });
+    V.sum = h("div", { "class": "hist-sum" });
+    V.chart = h("div", { "class": "hist-chart", tabindex: "0", role: "img", "data-rows": "0", "data-markers": "0", "aria-label": "Battery, chip and whole-Mac power over time" });
     V.tip = h("div", { "class": "hist-tip", hidden: true });
-    V.labels = h("div", { "class": "hist-labels", "aria-hidden": "true" });
-    V.note = h("div", { "class": "hist-note", hidden: true });
-    V.chart = h("div", { "class": "hist-chart", tabindex: "0", role: "img", "data-rows": "0", "data-markers": "0" },
-      [V.base, V.labels, V.over, V.tip, V.note]);
+    V.chart.appendChild(V.tip);
+    V.chartLines = h("div", { "class": "hist-lines" });
+    V.chart.insertBefore(V.chartLines, V.tip);
     V.tableWrap = h("div", { "class": "hist-table-wrap", hidden: true });
-    V.root = h("section", { "class": "hist-view" }, [head, V.sum, h("div", { "class": "hist-body panel" }, [V.chart, V.tableWrap])]);
+    [V.head, V.sum, V.chart, V.tableWrap].forEach(function (n) { V.host.appendChild(n); });
+    V.root.appendChild(V.host);
     el.appendChild(V.root);
 
-    V.range.addEventListener("click", function (e) {
-      var b = e.target.closest("[data-hours]");
-      if (b) request(+b.getAttribute("data-hours"));
+    V.head.addEventListener("click", function (e) {
+      var b = e.target.closest("button");
+      if (!b) return;
+      if (b.hasAttribute("data-hours")) request(+b.getAttribute("data-hours"));
+      else if (b.classList.contains("hist-tablebtn")) { state.table = !state.table; layoutMode(); }
     });
-    V.tableBtn.addEventListener("click", function () { state.table = !state.table; layoutMode(); });
-    V.over.addEventListener("pointermove", function (e) { pointAt(e.clientX); });
-    V.over.addEventListener("pointerleave", function () { setHover(null); });
+    V.chart.addEventListener("pointermove", function (e) { pointAt(e.clientX); });
+    V.chart.addEventListener("pointerleave", function () { setHover(null); });
     V.chart.addEventListener("keydown", function (e) {
       if (!V.plot || !V.plot.rows.length) return;
       var n = V.plot.rows.length, i = V.hover == null ? n - 1 : V.hover;
@@ -69,14 +59,12 @@
       if (V && HG.visible() && state.hours <= 6) request(state.hours, true);
       else if (V) V.stale = true;
     }, 60000);
-    if (window.ResizeObserver) { V.ro = new ResizeObserver(function () { sizeAndDraw(); }); V.ro.observe(V.chart); }
-    else { V.onResize = sizeAndDraw; window.addEventListener("resize", V.onResize); }
-    markRange();
-    layoutMode();
+    if (window.ResizeObserver) { V.ro = new ResizeObserver(function () { size(); }); V.ro.observe(V.root); }
+    else { V.onResize = size; window.addEventListener("resize", V.onResize); }
+    size();
     if (cache && cache.hours === state.hours) {
       V.data = cache;
-      renderSummary();
-      if (state.table) renderTable(); else sizeAndDraw();
+      redraw();
       request(state.hours, true);
     } else request(state.hours);
   }
@@ -92,35 +80,43 @@
     V = null;
   }
 
-  function markRange() {
-    Array.prototype.forEach.call(V.range.children, function (b) {
-      var on = +b.getAttribute("data-hours") === state.hours;
-      b.classList.toggle("is-active", on);
-      b.setAttribute("aria-pressed", on ? "true" : "false");
-    });
+  function size() {
+    if (!V) return;
+    var fit = G.place(V.root, V.host, true), C = fit.C, R = fit.R;
+    if (C < 60 || R < 16) return;
+    if (C === V.C && R === V.R) return;
+    V.C = C; V.R = R;
+    V.tableWrap.style.height = (R - 3) * G.ch + "px";
+    redraw();
   }
+  function redraw() {
+    if (!V || !V.C) return;
+    drawHead();
+    drawSummary();
+    if (state.table) renderTable(); else drawChart();
+  }
+
   function layoutMode() {
-    V.tableBtn.classList.toggle("is-on", state.table);
-    V.tableBtn.setAttribute("aria-pressed", state.table ? "true" : "false");
     V.chart.hidden = state.table;
     V.tableWrap.hidden = !state.table;
-    if (state.table) renderTable(); else sizeAndDraw();
+    redraw();
   }
 
   function request(hours, quiet) {
     state.hours = hours;
     V.want = hours;
     V.stale = false;
-    markRange();
     if (!quiet) {
       V.chart.classList.add("is-loading");
-      HG.text(V.status, "loading…");
+      V.status = "loading…";
     }
+    drawHead();
     clearTimeout(V.timeout);
     V.timeout = setTimeout(function () {
       if (!V || V.want !== hours || (V.data && V.data.hours === hours)) return;
-      HG.text(V.status, "no answer from the app");
+      V.status = "no answer from the app";
       V.chart.classList.remove("is-loading");
+      drawHead();
     }, 5000);
     HG.send({ cmd: "history", hours: hours });
   }
@@ -143,18 +139,32 @@
     }).map(function (e) { return { t: e.t, text: typeof e.text === "string" ? e.text : "", kind: typeof e.kind === "string" ? e.kind : "info" }; });
     V.data = cache = { hours: V.want, rows: rows, events: events, at: HG.store.now() };
     V.chart.classList.remove("is-loading");
-    HG.text(V.status, rows.length ? rows.length + " readings from the guard's log" : "");
+    V.status = rows.length ? rows.length + " readings from the guard's log" : "";
+    V.hover = null;
     if (HG.log && HG.log.merge) HG.log.merge(events);
-    renderSummary();
-    if (state.table) renderTable(); else sizeAndDraw();
+    redraw();
+  }
+
+  /* ---------- the head line: title, ranges, status, table ---------- */
+  function drawHead() {
+    if (!V.C) return;
+    var b = new G.Buf(V.C, 1), x = b.put(0, 0, "HISTORY", "tone-bright sec-title") + 2;
+    RANGES.forEach(function (r) {
+      var on = r[0] === state.hours;
+      var g = G.group("button", "fchip" + (on ? " is-active" : ""), { "data-hours": String(r[0]), "aria-pressed": on ? "true" : "false" });
+      x = b.put(x, 0, "[", on ? "tone-green" : "tone-dim", { g: g });
+      x = b.put(x, 0, r[1], on ? "tone-bright" : "tone-muted", { g: g });
+      x = b.put(x, 0, "]", on ? "tone-green" : "tone-dim", { g: g }) + 1;
+    });
+    var tb = G.group("button", "chipbtn hist-tablebtn" + (state.table ? " is-on" : ""), { "aria-pressed": state.table ? "true" : "false", title: "Show the same readings as a table" });
+    var label = state.table ? "chart" : "table", tx = V.C - label.length - 2;
+    b.put(tx, 0, "[", "tone-dim", { g: tb }); b.put(tx + 1, 0, label, "tone-muted", { g: tb }); b.put(tx + 1 + label.length, 0, "]", "tone-dim", { g: tb });
+    var st = V.status || "";
+    b.put(tx - 3 - G.width(st), 0, st, "tone-dim hist-status");
+    G.paint(V.head, b, V.headSt);
   }
 
   /* ---------- summary: plain facts about the range ---------- */
-  function cell(label, value, sub, tone) {
-    return h("div", { "class": "hs-cell" + (tone ? " " + tone : "") }, [
-      h("span", { "class": "lbl", text: label }), h("span", { "class": "hs-val", text: value }), h("span", { "class": "hs-sub", text: sub })
-    ]);
-  }
   function lim(k, d) { var s = HG.store.get(); var v = s && num(s.limits[k]); return v === null || v === undefined ? d : v; }
   function spacing(rows) {
     if (rows.length < 2) return 60;
@@ -163,14 +173,14 @@
     ds.sort(function (a, b) { return a - b; });
     return Math.max(1, ds[Math.floor(ds.length / 2)]);
   }
-  function renderSummary() {
-    var d = V.data;
-    V.sum.textContent = "";
-    if (!d) return;
+  function drawSummary() {
+    var d = V.data, b = new G.Buf(V.C, 2);
+    if (!d) { G.paint(V.sum, b, V.sumSt); return; }
     var rows = d.rows, label = RANGES.filter(function (r) { return r[0] === d.hours; })[0];
     var span = label ? label[1] : fmt.duration(d.hours * 3600);
     if (!rows.length) {
-      V.sum.appendChild(h("div", { "class": "hs-empty", text: "Nothing in the guard's log for the last " + span + "." }));
+      b.put(0, 0, "Nothing in the guard's log for the last " + span + ".", "tone-dim hs-empty");
+      G.paint(V.sum, b, V.sumSt);
       return;
     }
     function peak(k) { var m = null; rows.forEach(function (r) { if (r[k] !== null && (m === null || r[k] > m)) m = r[k]; }); return m; }
@@ -187,16 +197,29 @@
     var bsub = bp === null ? "no battery reading" : bp >= pause ? "reached the " + pause + " °C pause mark" :
       bp >= ease ? "reached the " + ease + " °C slow mark" : bp >= calm ? "over the " + calm + " °C calm mark" :
       "never reached " + calm + " °C";
-    V.sum.appendChild(cell("Battery peak", bp === null ? "none" : fmt.temp(bp), bsub, bp !== null && bp >= pause ? "tone-red" : bp !== null && bp >= ease ? "tone-amber" : ""));
-    V.sum.appendChild(cell("Chip peak", fmt.temp(cp), cp === null ? "no reading" : "average " + fmt.temp(avg("chip"))));
-    V.sum.appendChild(cell("Whole Mac", wa === null ? "—" : fmt.watts(wa) + " avg", wp === null ? "no power reading" : "peak " + fmt.watts(wp)));
-    V.sum.appendChild(cell("Guard", slowS || pauseS ? [slowS ? fmt.duration(slowS) + " easing" : "", pauseS ? fmt.duration(pauseS) + " pausing" : ""].filter(Boolean).join(", ") : "never stepped in",
-      acts ? "acted " + acts + (acts === 1 ? " time" : " times") : "nothing slowed or paused", slowS || pauseS ? "tone-amber" : ""));
     var tops = {}, best = null;
     rows.forEach(function (r) { if (r.topName) { tops[r.topName] = (tops[r.topName] || 0) + 1; if (!best || tops[r.topName] > tops[best]) best = r.topName; } });
-    V.sum.appendChild(cell("Busiest most often", best || "—", best ? "top process " + Math.round(tops[best] / rows.length * 100) + "% of the time" : ""));
+    var cells = [
+      ["battery peak", bp === null ? "none" : fmt.temp(bp), bsub, bp !== null && bp >= pause ? "tone-red" : bp !== null && bp >= ease ? "tone-amber" : "tone-green"],
+      ["chip peak", fmt.temp(cp), cp === null ? "no reading" : "average " + fmt.temp(avg("chip")), "tone-text"],
+      ["whole Mac", wa === null ? "—" : fmt.watts(wa) + " avg", wp === null ? "no power reading" : "peak " + fmt.watts(wp), "tone-text"],
+      ["guard", slowS || pauseS ? [slowS ? fmt.duration(slowS) + " easing" : "", pauseS ? fmt.duration(pauseS) + " pausing" : ""].filter(Boolean).join(", ") : "never stepped in",
+        acts ? "acted " + acts + (acts === 1 ? " time" : " times") : "nothing slowed or paused", slowS || pauseS ? "tone-amber" : "tone-green"],
+      ["busiest most often", best || "—", best ? "top process " + Math.round(tops[best] / rows.length * 100) + "% of the time" : "", "tone-text"]
+    ];
+    var cw = Math.floor(V.C / cells.length);
+    cells.forEach(function (c, i) {
+      var x = i * cw;
+      var vx = b.put(x, 0, c[0] + " ", "tone-dim");
+      b.put(vx, 0, G.clip(c[1], cw - (vx - x) - 2), c[3] + " hs-val");
+      b.put(x, 1, G.clip(c[2], cw - 2), "tone-dim hs-sub");
+    });
     var first = rows[0].t, from = HG.store.now() - d.hours * 3600;
-    if (first > from + step * 3) V.sum.appendChild(h("div", { "class": "hs-note", text: "The log starts at " + fmt.clock(first) + (d.hours > 24 ? " on " + day(first) : "") + "; there's nothing earlier." }));
+    if (first > from + step * 3) {
+      var note = "the log starts at " + fmt.clock(first) + (d.hours > 24 ? " on " + day(first) : "") + "; there's nothing earlier";
+      b.put(V.C - G.width(note), 1, note, "tone-amber hs-note");
+    }
+    G.paint(V.sum, b, V.sumSt);
   }
   function day(t) {
     var d = new Date(t * 1000);
@@ -204,302 +227,232 @@
   }
 
   /* ---------- the chart ---------- */
-  function sizeAndDraw() {
-    if (!V || state.table) return;
-    var W = V.chart.clientWidth, H = V.chart.clientHeight;
-    if (W < 50 || H < 50) return;
-    var dpr = Math.min(2, window.devicePixelRatio || 1);
-    [V.base, V.over].forEach(function (c) {
-      if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) {
-        c.width = Math.round(W * dpr); c.height = Math.round(H * dpr);
-        c.style.width = W + "px"; c.style.height = H + "px";
-      }
-    });
-    V.W = W; V.H = H; V.dpr = dpr;
-    drawBase();
-    drawOver();
-  }
-
   function niceStep(span, target) {
     var raw = span / target, mag = Math.pow(10, Math.floor(Math.log10(raw))), n = raw / mag;
     return (n < 1.5 ? 1 : n < 3 ? 2 : n < 7 ? 5 : 10) * mag;
   }
-
   function geometry(d) {
-    var W = V.W, H = V.H;
-    var g = { padL: 44, padR: 78, padT: 8, axisH: 24, laneH: 30, gap: 12 };
-    g.x0 = g.padL; g.x1 = W - g.padR;
-    var avail = H - g.padT - g.axisH - g.laneH - g.gap * 3;
+    var C = V.C, Hc = V.R - 3, g = {};
+    g.x0 = 7; g.x1 = C - 12;                 /* plot columns [x0, x1) */
+    g.n = g.x1 - g.x0;
+    var avail = Hc - 7;
     var hb = Math.round(avail * 0.42), hc = Math.round(avail * 0.29), hs = avail - hb - hc;
-    var y = g.padT;
-    g.panels = [];
     var rows = d.rows;
     function ext(k) { var lo = Infinity, hi = -Infinity; rows.forEach(function (r) { if (r[k] !== null) { lo = Math.min(lo, r[k]); hi = Math.max(hi, r[k]); } }); return lo <= hi ? [lo, hi] : null; }
     var calm = lim("batteryCalm", 35), ease = lim("batteryEase", 37), pause = lim("batteryPause", 40);
     var cCalm = lim("chipCalm", 95), cEase = lim("chipEase", 105);
     var eb = ext("battery"), ec = ext("chip"), es = ext("systemW");
-    g.panels.push({ key: "battery", title: "Battery", unit: "°C", y: y, h: hb, color: C.battery,
+    var y = 1;
+    g.panels = [];
+    g.panels.push({ key: "battery", title: "battery · °C", y: y, h: hb,
       lo: Math.min(eb ? Math.floor(eb[0] - 1) : 25, calm - 6), hi: Math.max(pause + 2, eb ? Math.ceil(eb[1] + 0.5) : 0),
-      marks: [[calm, "calm", C.green], [ease, "slow", C.amber], [pause, "pause", C.red]],
-      zones: [[ease, pause, C.amber, 0.07], [pause, Infinity, C.red, 0.08]], warm: ease, hot: pause, fmt: fmt.temp });
-    y += hb + g.gap;
-    g.panels.push({ key: "chip", title: "Chip", unit: "°C", y: y, h: hc, color: C.chip,
+      marks: [[calm, "calm", "tone-green"], [ease, "slow", "tone-amber"], [pause, "pause", "tone-red"]], warm: ease, hot: pause, fmt: fmt.temp });
+    y += hb + 1;
+    g.panels.push({ key: "chip", title: "chip · °C", y: y, h: hc,
       lo: Math.min(ec ? Math.floor(ec[0] / 10) * 10 : 30, 30), hi: Math.max(cEase + 5, ec ? Math.ceil(ec[1] / 10) * 10 : 0),
-      marks: [[cCalm, "calm", C.green], [cEase, "slow", C.amber]],
-      zones: [[cCalm, cEase, C.amber, 0.05], [cEase, Infinity, C.red, 0.07]], warm: cCalm, hot: cEase, fmt: fmt.temp });
-    y += hc + g.gap;
-    var top = es ? es[1] * 1.15 : 10;
-    var st = niceStep(Math.max(10, top), 3);
-    g.panels.push({ key: "systemW", title: "Whole Mac", unit: "W", y: y, h: hs, color: C.system,
-      lo: 0, hi: Math.ceil(Math.max(10, top) / st) * st, marks: [], zones: [], fmt: fmt.watts });
-    y += hs + g.gap;
-    g.lane = { y: y, h: g.laneH };
-    g.axisY = y + g.laneH + 4;
+      marks: [[cCalm, "calm", "tone-green"], [cEase, "slow", "tone-amber"]], warm: cCalm, hot: cEase, fmt: fmt.temp });
+    y += hc + 1;
+    var top = es ? es[1] * 1.15 : 10, st = niceStep(Math.max(10, top), 3);
+    g.panels.push({ key: "systemW", title: "whole Mac · W", y: y, h: hs, lo: 0, hi: Math.ceil(Math.max(10, top) / st) * st, marks: [], fmt: fmt.watts });
+    y += hs + 1;
+    g.laneY = y; g.axisY = y + 1; g.H = y + 3;
     g.t1 = Math.max(HG.store.now(), rows.length ? rows[rows.length - 1].t : 0);
     g.t0 = g.t1 - d.hours * 3600;
-    g.X = function (t) { return g.x0 + (t - g.t0) / (g.t1 - g.t0) * (g.x1 - g.x0); };
-    g.panels.forEach(function (p) {
-      p.Y = function (v) { return p.y + p.h - (HG.clamp(v, p.lo, p.hi) - p.lo) / (p.hi - p.lo) * p.h; };
-    });
+    g.col = function (t) { return Math.floor((t - g.t0) / (g.t1 - g.t0) * g.n); };
     g.step = spacing(rows);
     return g;
   }
 
-  function drawBase() {
-    var ctx = V.base.getContext("2d"), W = V.W, H = V.H, d = V.data;
-    ctx.setTransform(V.dpr, 0, 0, V.dpr, 0, 0);
-    ctx.clearRect(0, 0, W, H);
-    V.labels.textContent = "";
-    V.note.hidden = true;
-    if (!d) { V.plot = null; return; }
+  function drawChart() {
+    var d = V.data;
+    if (!V.C) return;
+    if (!d) { G.paint(V.chartLines, new G.Buf(V.C, 1), V.chartSt); V.plot = null; return; }
     var g = geometry(d), rows = d.rows.filter(function (r) { return r.t >= g.t0 - g.step; });
     V.plot = { g: g, rows: rows };
     V.chart.setAttribute("data-rows", String(rows.length));
-    ctx.font = FONT;
-    ctx.textBaseline = "middle";
-
-    /* guard actions: faint columns through every chart, solid blocks in the lane */
-    var markers = 0, prev = false;
-    rows.forEach(function (r, i) {
+    var b = new G.Buf(V.C, g.H);
+    b.box(0, 0, V.C, g.H, "tone-line");
+    /* one bucket per column: the highest reading in it, and what the guard did */
+    var buckets = [];
+    for (var i = 0; i < g.n; i++) buckets.push(null);
+    var gapS = g.step * 3.5, markers = 0, prev = false;
+    rows.forEach(function (r, k) {
+      var c = g.col(r.t);
       var a = r.eased > 0 || r.paused > 0;
       if (a && !prev) markers++;
       prev = a;
-      var lvl = r.level || 0;
-      if (!a && lvl <= 0) return;
-      var xa = g.X(r.t), xb = i + 1 < rows.length && rows[i + 1].t - r.t < g.step * 3 ? g.X(rows[i + 1].t) : xa + Math.max(2, (g.x1 - g.x0) * g.step / (g.t1 - g.t0));
-      var c = r.paused > 0 || lvl >= 2 ? C.red : C.amber;
-      ctx.fillStyle = rgba(c, 0.07);
-      ctx.fillRect(xa, g.padT, Math.max(1, xb - xa), g.lane.y - g.padT - g.gap / 2);
-      ctx.fillStyle = rgba(c, lvl >= 1 ? 0.75 : 0.45);
-      ctx.fillRect(xa, g.lane.y + 7, Math.max(1.5, xb - xa), 10);
+      if (c < 0 || c >= g.n) return;
+      var bk = buckets[c] || (buckets[c] = { battery: null, chip: null, systemW: null, level: 0, act: 0, idx: k });
+      ["battery", "chip", "systemW"].forEach(function (key) { if (r[key] !== null && (bk[key] === null || r[key] > bk[key])) bk[key] = r[key]; });
+      bk.level = Math.max(bk.level, r.level || 0);
+      if (r.paused > 0) bk.act = 2; else if (r.eased > 0) bk.act = Math.max(bk.act, 1);
     });
+    /* fill short gaps between readings (a slice of time narrower than one reading) */
+    for (var j = 1; j < g.n; j++) if (!buckets[j] && buckets[j - 1]) {
+      var nxt = null;
+      for (var k2 = j + 1; k2 < g.n && k2 <= j + Math.ceil(gapS / ((g.t1 - g.t0) / g.n)); k2++) if (buckets[k2]) { nxt = k2; break; }
+      if (nxt !== null && (nxt - j) * (g.t1 - g.t0) / g.n < gapS) buckets[j] = buckets[j - 1];
+    }
     V.chart.setAttribute("data-markers", String(markers));
-
-    g.panels.forEach(function (p) { drawPanel(ctx, g, p, rows); });
-
-    /* lane: baseline, label, events */
-    var ly = g.lane.y + 12;
-    ctx.strokeStyle = C.axis; ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.moveTo(g.x0, ly + 0.5); ctx.lineTo(g.x1, ly + 0.5); ctx.stroke();
-    label("Guard", g.x0 + 8, g.lane.y + 1, "hl-title hl-lane");
-    if (!markers && !rows.some(function (r) { return (r.level || 0) > 0; })) label("didn't slow or pause anything in this range", g.x0 + (g.x1 - g.x0) / 2, ly, "hl-quiet");
-    var kinds = HG.dict({ pause: C.red, slow: C.amber, resume: C.green, manual: C.orange, warn: C.amber, guard: C.orange, error: C.red });
+    var cur = V.hover != null && rows[V.hover] ? g.col(rows[V.hover].t) : null;
+    g.panels.forEach(function (p, pi) {
+      if (pi) { b.set(0, p.y - 1, "├", "tone-line"); b.hline(1, p.y - 1, V.C - 2, "─", "tone-line"); b.set(V.C - 1, p.y - 1, "┤", "tone-line"); }
+      b.put(2, p.y - 1, " " + p.title + " ", "tone-muted hl-title");
+      drawPanel(b, g, p, buckets, cur);
+    });
+    /* the guard lane */
+    var ly = g.laneY;
+    b.set(0, ly - 1, "├", "tone-line"); b.hline(1, ly - 1, V.C - 2, "─", "tone-line"); b.set(V.C - 1, ly - 1, "┤", "tone-line");
+    b.put(1, ly, " guard", "tone-muted hl-lane");
+    var any = false;
+    for (var c = 0; c < g.n; c++) {
+      var bk = buckets[c], lv = bk ? Math.max(bk.level, bk.act) : 0;
+      if (lv > 0) any = true;
+      b.set(g.x0 + c, ly, lv >= 2 ? "█" : lv === 1 ? "▓" : bk ? "─" : " ", lv >= 2 ? "tone-red lane-pause" : lv === 1 ? "tone-amber lane-ease" : "tone-faint");
+    }
+    var kinds = HG.dict({ pause: "tone-red", slow: "tone-amber", resume: "tone-green", manual: "tone-orange", warn: "tone-amber", guard: "tone-orange", error: "tone-red" });
     d.events.forEach(function (e) {
       if (e.t < g.t0 || e.t > g.t1 || !kinds[e.kind]) return;
-      var x = g.X(e.t);
-      ctx.fillStyle = C.surface;
-      ctx.beginPath(); ctx.arc(x, g.lane.y + 25, 4.5, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = rgba(kinds[e.kind], 0.9);
-      ctx.beginPath(); ctx.arc(x, g.lane.y + 25, 2.5, 0, Math.PI * 2); ctx.fill();
+      var c = g.col(e.t);
+      if (c >= 0 && c < g.n && b.get(g.x0 + c, ly) !== "█" && b.get(g.x0 + c, ly) !== "▓") b.set(g.x0 + c, ly, "•", kinds[e.kind] + " lane-ev");
     });
-
-    /* time axis */
-    var span = g.t1 - g.t0, px = g.x1 - g.x0;
+    if (!any) {
+      var q = " didn't slow or pause anything in this range ";
+      b.put(g.x0 + Math.floor((g.n - q.length) / 2), ly, q, "tone-dim hl-quiet");
+    }
+    if (cur !== null && cur >= 0 && cur < g.n) b.set(g.x0 + cur, ly, "│", "tone-bright h-cur");
+    /* the time axis */
+    var ay = g.axisY, span = g.t1 - g.t0;
     var steps = [300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400];
-    var stp = steps.filter(function (s) { return px / (span / s) >= 92; })[0] || 86400;
+    var stp = steps.filter(function (s) { return g.n / (span / s) >= 12; })[0] || 86400;
     var tz = new Date().getTimezoneOffset() * 60;
     var first = Math.ceil((g.t0 - tz) / stp) * stp + tz;
-    ctx.fillStyle = C.text;
-    ctx.textAlign = "center";
     for (var t = first; t <= g.t1; t += stp) {
-      var x = g.X(t);
-      if (x < g.x0 + 18 || x > g.x1 - 48) continue;
-      ctx.strokeStyle = C.grid;
-      ctx.beginPath(); ctx.moveTo(Math.round(x) + 0.5, g.padT); ctx.lineTo(Math.round(x) + 0.5, g.lane.y + g.laneH); ctx.stroke();
-      ctx.fillText(stp >= 86400 ? day(t) : fmt.clock(t).slice(0, 5), x, g.axisY + 8);
+      var cx = g.col(t);
+      if (cx < 3 || cx > g.n - 8) continue;
+      b.set(g.x0 + cx, ay + 1, "┴", "tone-line");
+      var lab = stp >= 86400 ? day(t) : fmt.clock(t).slice(0, 5);
+      b.put(g.x0 + cx - Math.floor(lab.length / 2), ay, lab, "tone-dim");
     }
-    ctx.textAlign = "right";
-    ctx.fillText("now", g.x1, g.axisY + 8);
-
-    if (!rows.length) {
-      V.note.hidden = false;
-      HG.text(V.note, V.chart.classList.contains("is-loading") ? "" : "Nothing in the guard's log for this range yet.");
+    b.put(g.x1 - 3, ay, "now", "tone-dim");
+    if (!rows.length && !V.chart.classList.contains("is-loading")) {
+      var msg = " Nothing in the guard's log for this range yet. ";
+      b.put(Math.floor((V.C - msg.length) / 2), Math.floor(g.H / 2), msg, "tone-dim hist-note");
     }
+    G.paint(V.chartLines, b, V.chartSt);
+    drawTip(cur, g, rows);
   }
 
-  function label(text, x, y, cls) {
-    var el = h("span", { "class": "hl " + (cls || ""), text: text, style: "left:" + Math.round(x) + "px;top:" + Math.round(y) + "px" });
-    V.labels.appendChild(el);
-    return el;
-  }
-
-  function drawPanel(ctx, g, p, rows) {
-    var x0 = g.x0, x1 = g.x1, yt = p.y, yb = p.y + p.h;
-    /* zones (the guard's limits) */
-    p.zones.forEach(function (z) {
-      if (z[0] >= p.hi) return;
-      var ya = p.Y(Math.min(z[1], p.hi)), yb2 = p.Y(Math.max(z[0], p.lo));
-      ctx.fillStyle = rgba(z[2], z[3]);
-      ctx.fillRect(x0, ya, x1 - x0, yb2 - ya);
-    });
-    /* grid + y ticks */
-    var stp = niceStep(p.hi - p.lo, p.h > 140 ? 4 : 3);
-    ctx.lineWidth = 1;
-    ctx.textAlign = "right";
-    for (var v = Math.ceil(p.lo / stp) * stp; v <= p.hi + 1e-9; v += stp) {
-      var y = Math.round(p.Y(v)) + 0.5;
-      ctx.strokeStyle = C.grid;
-      ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(x1, y); ctx.stroke();
-      ctx.fillStyle = C.text;
-      if (y > yt + 14) ctx.fillText(String(Math.round(v * 10) / 10), x0 - 8, y);
-    }
-    ctx.strokeStyle = C.axis;
-    ctx.beginPath(); ctx.moveTo(x0, yb + 0.5); ctx.lineTo(x1, yb + 0.5); ctx.stroke();
-    /* limit marks, labelled at the right */
+  function drawPanel(b, g, p, buckets, cur) {
+    var hgt = p.h;
+    function rowOf(v) { return p.y + hgt - 1 - HG.clamp(Math.floor((v - p.lo) / (p.hi - p.lo) * hgt), 0, hgt - 1); }
+    /* y labels: top and bottom of the scale */
+    b.put(1, p.y, G.padL(String(Math.round(p.hi)), 4), "tone-dim");
+    b.put(1, p.y + hgt - 1, G.padL(String(Math.round(p.lo)), 4), "tone-dim");
+    for (var yy = p.y; yy < p.y + hgt; yy++) b.set(g.x0 - 1, yy, "┤", "tone-faint");
+    /* the limits, as dotted lines with their names at the right */
+    var used = {};
     p.marks.forEach(function (m) {
       if (m[0] < p.lo || m[0] > p.hi) return;
-      var y = Math.round(p.Y(m[0])) + 0.5;
-      ctx.strokeStyle = rgba(m[2], 0.55);
-      ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(x1 + 6, y); ctx.stroke();
-      label(m[0] + " " + m[1], x1 + 10, y, "hl-mark tone-" + (m[2] === C.red ? "red" : m[2] === C.amber ? "amber" : "green"));
+      var y = rowOf(m[0]);
+      if (used[y]) return;
+      used[y] = 1;
+      b.hline(g.x0, y, g.n, "┄", m[2] + " dimmed hl-mark");
+      b.put(g.x1 + 1, y, G.clip(m[0] + " " + m[1], V.C - g.x1 - 3), m[2] + " hl-mark");
     });
-    label(p.title + " · " + p.unit, x0 + 8, yt + 9, "hl-title");
-
-    /* the line, broken where the log has a gap (asleep, guard off) */
-    var gapS = g.step * 3.5, segs = [], cur = null;
-    rows.forEach(function (r, i) {
-      var v = r[p.key];
-      if (v === null || (cur && r.t - rows[i - 1].t > gapS)) { if (cur && cur.length) segs.push(cur); cur = null; }
-      if (v === null) return;
-      (cur = cur || []).push([g.X(r.t), p.Y(v), v]);
-    });
-    if (cur && cur.length) segs.push(cur);
-    function path(seg) {
-      ctx.beginPath();
-      seg.forEach(function (q, k) { if (k) ctx.lineTo(q[0], q[1]); else ctx.moveTo(q[0], q[1]); });
+    /* the columns: full blocks up to the reading, the top one in eighths */
+    var peak = null;
+    for (var c = 0; c < g.n; c++) {
+      var bk = buckets[c], v = bk ? bk[p.key] : null;
+      if (v === null || v === undefined) continue;
+      if (!peak || v > peak.v) peak = { v: v, c: c };
+      var e = Math.max(1, Math.round(HG.clamp((v - p.lo) / (p.hi - p.lo), 0, 1) * hgt * 8));
+      var full = Math.floor(e / 8), part = e % 8;
+      var tone = p.hot != null && v >= p.hot ? "tone-red" : p.warm != null && v >= p.warm ? "tone-amber" :
+        p.key === "systemW" ? "tone-muted" : "tone-green";
+      for (var k = 0; k < full; k++) b.set(g.x0 + c, p.y + hgt - 1 - k, "█", tone + (k === full - 1 && !part ? " h-top" : " dimmed h-fill"));
+      if (part && full < hgt) b.set(g.x0 + c, p.y + hgt - 1 - full, BLOCKS[part - 1], tone + " h-top");
     }
-    ctx.save();
-    ctx.beginPath(); ctx.rect(x0, yt, x1 - x0, p.h + 1); ctx.clip();
-    segs.forEach(function (seg) {
-      path(seg);
-      ctx.lineTo(seg[seg.length - 1][0], yb); ctx.lineTo(seg[0][0], yb); ctx.closePath();
-      ctx.fillStyle = "rgba(127, 211, 154, 0.07)";
-      if (p.key === "systemW") ctx.fillStyle = "rgba(185, 199, 180, 0.06)";
-      ctx.fill();
-    });
-    ctx.lineWidth = 1.6; ctx.lineJoin = "round"; ctx.lineCap = "round";
-    /* colour by zone: series colour below the warm mark, amber, then red */
-    var bands = p.warm != null ? [[p.lo - 1e3, p.warm, p.color], [p.warm, p.hot, rgba(C.amber, 1)], [p.hot, p.hi + 1e3, rgba(C.red, 1)]] : [[-1e9, 1e9, p.color]];
-    bands.forEach(function (b) {
-      if (b[0] > p.hi || b[1] < p.lo) return;
-      ctx.save();
-      var ya = p.Y(Math.min(b[1], p.hi)), yb2 = p.Y(Math.max(b[0], p.lo));
-      ctx.beginPath(); ctx.rect(x0 - 2, b[1] >= p.hi ? yt - 4 : ya, x1 - x0 + 4, (b[0] <= p.lo ? yb + 4 : yb2) - (b[1] >= p.hi ? yt - 4 : ya)); ctx.clip();
-      ctx.strokeStyle = b[2];
-      segs.forEach(function (seg) {
-        if (seg.length === 1) { ctx.fillStyle = b[2]; ctx.fillRect(seg[0][0] - 1, seg[0][1] - 1, 2, 2); return; }
-        path(seg); ctx.stroke();
-      });
-      ctx.restore();
-    });
-    ctx.restore();
     /* the peak, labelled once */
-    var pk = null;
-    segs.forEach(function (seg) { seg.forEach(function (q) { if (!pk || q[2] > pk[2]) pk = q; }); });
-    if (pk && p.key !== "systemW" || pk && pk[2] > 0) {
-      ctx.fillStyle = C.surface;
-      ctx.beginPath(); ctx.arc(pk[0], pk[1], 5, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = p.hot != null && pk[2] >= p.hot ? rgba(C.red, 1) : p.warm != null && pk[2] >= p.warm ? rgba(C.amber, 1) : p.color;
-      ctx.beginPath(); ctx.arc(pk[0], pk[1], 3.2, 0, Math.PI * 2); ctx.fill();
-      var right = pk[0] < x1 - 110;
-      var el = label("peak " + p.fmt(pk[2]), pk[0] + (right ? 9 : -9), pk[1] - (pk[1] - yt < 16 ? -12 : 12), "hl-peak" + (right ? "" : " is-left"));
-      el.title = "Highest reading in this range";
+    if (peak && (p.key !== "systemW" || peak.v > 0)) {
+      var py = Math.max(p.y, rowOf(peak.v) - 1), lab = "peak " + p.fmt(peak.v);
+      var lx = g.x0 + peak.c + 2 + lab.length < g.x1 ? g.x0 + peak.c + 2 : g.x0 + peak.c - lab.length - 1;
+      if (py > p.y || lx > g.x0 + 16) b.put(lx, py, lab, "tone-text hl-peak");
+    }
+    if (cur !== null && cur >= 0 && cur < g.n) {
+      for (var y2 = p.y; y2 < p.y + hgt; y2++) {
+        var ch = b.get(g.x0 + cur, y2);
+        if (ch === " " || ch === "┄") b.set(g.x0 + cur, y2, "│", "tone-bright h-cur");
+        else b.set(g.x0 + cur, y2, ch, "tone-bright h-cur");
+      }
     }
   }
 
   /* ---------- hover ---------- */
   function pointAt(clientX) {
     if (!V.plot || !V.plot.rows.length) return;
-    var r = V.over.getBoundingClientRect(), x = clientX - r.left, g = V.plot.g, rows = V.plot.rows;
-    if (x < g.x0 - 10 || x > g.x1 + 10) { setHover(null); return; }
-    var t = g.t0 + (x - g.x0) / (g.x1 - g.x0) * (g.t1 - g.t0);
+    var r = V.chartLines.getBoundingClientRect(), g = V.plot.g, rows = V.plot.rows;
+    var col = Math.floor((clientX - r.left) / G.cw) - g.x0;
+    if (col < -1 || col > g.n) { setHover(null); return; }
+    var t = g.t0 + (col + 0.5) / g.n * (g.t1 - g.t0);
     var lo = 0, hi = rows.length - 1;
     while (hi - lo > 1) { var m = (lo + hi) >> 1; if (rows[m].t < t) lo = m; else hi = m; }
     setHover(Math.abs(rows[lo].t - t) <= Math.abs(rows[hi].t - t) ? lo : hi);
   }
-  /* redrawn only when the hovered reading changes, so at most once per
-     reading crossed: cheap enough to do right away */
+  /* redrawn only when the hovered reading lands in another column */
   function setHover(i) {
     if (!V || i === V.hover) return;
+    var g = V.plot && V.plot.g, rows = V.plot && V.plot.rows;
+    var was = V.hover != null && rows && rows[V.hover] ? g.col(rows[V.hover].t) : null;
     V.hover = i;
-    drawOver();
+    var now = i != null && rows && rows[i] ? g.col(rows[i].t) : null;
+    if (was === now && i != null) { drawTip(now, g, rows); return; }
+    drawChart();
   }
-  function drawOver() {
-    if (!V || !V.W) return;
-    var ctx = V.over.getContext("2d");
-    ctx.setTransform(V.dpr, 0, 0, V.dpr, 0, 0);
-    ctx.clearRect(0, 0, V.W, V.H);
-    if (V.hover == null || !V.plot || !V.plot.rows[V.hover]) { V.tip.hidden = true; return; }
-    var g = V.plot.g, r = V.plot.rows[V.hover], x = Math.round(g.X(r.t)) + 0.5;
-    ctx.strokeStyle = "rgba(230, 240, 225, 0.35)";
-    ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.moveTo(x, g.padT); ctx.lineTo(x, g.lane.y + g.laneH); ctx.stroke();
-    g.panels.forEach(function (p) {
-      var v = r[p.key];
-      if (v === null) return;
-      var y = p.Y(v);
-      ctx.fillStyle = C.surface;
-      ctx.beginPath(); ctx.arc(x, y, 6, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = p.hot != null && v >= p.hot ? rgba(C.red, 1) : p.warm != null && v >= p.warm ? rgba(C.amber, 1) : p.color;
-      ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.fill();
-    });
-    renderTip(r, x, g);
-  }
-  function renderTip(r, x, g) {
-    var tip = V.tip;
-    tip.textContent = "";
-    var when = fmt.clock(r.t).slice(0, 5) + (V.data.hours > 24 ? " · " + day(r.t) : "");
-    tip.appendChild(h("div", { "class": "tt-time", text: when }));
-    function line(val, lab, key) {
-      tip.appendChild(h("div", { "class": "tt-row" }, [h("i", { "class": "tt-key k-" + key }), h("b", { text: val }), h("span", { text: lab })]));
-    }
-    line(r.battery === null ? "—" : fmt.temp(r.battery), "battery", "battery");
-    line(fmt.temp(r.chip), "chip", "chip");
-    line(fmt.watts(r.systemW), "whole Mac", "system");
-    if (r.topName) line(fmt.watts(r.topW), "busiest: " + r.topName, "top");
+  function drawTip(cur, g, rows) {
+    var r = V.hover != null && rows ? rows[V.hover] : null;
+    if (!r || cur === null) { V.tip.hidden = true; return; }
+    var lines = [];
+    function line(val, lab, tone) { lines.push([[G.pad(val, 9), tone || "tone-bright"], [lab, "tone-dim"]]); }
+    line(r.battery === null ? "—" : fmt.temp(r.battery), "battery");
+    line(fmt.temp(r.chip), "chip");
+    line(fmt.watts(r.systemW), "whole Mac");
+    if (r.topName) line(fmt.watts(r.topW), "busiest: " + r.topName);
     var lvl = r.level == null ? null : HG.LEVELS[r.level] || null;
     var acts = [r.eased ? r.eased + " slowed" : "", r.paused ? r.paused + " paused" : ""].filter(Boolean).join(", ");
-    line(lvl || "—", "guard" + (acts ? " · " + acts : ""), lvl === "PAUSE" ? "pause" : lvl === "EASE" ? "ease" : "ok");
-    /* the nearest logged event, if one falls in this reading */
+    line(lvl || "—", "guard" + (acts ? " · " + acts : ""), lvl === "PAUSE" ? "tone-red" : lvl === "EASE" ? "tone-amber" : "tone-green");
     var near = null;
     V.data.events.forEach(function (e) { if (Math.abs(e.t - r.t) <= g.step && (!near || Math.abs(e.t - r.t) < Math.abs(near.t - r.t))) near = e; });
-    if (near) tip.appendChild(h("div", { "class": "tt-ev", text: near.text }));
-    tip.hidden = false;
-    var w = tip.offsetWidth, left = x + 14;
-    if (left + w > V.W - 6) left = x - 14 - w;
-    tip.style.left = Math.max(4, left) + "px";
-    tip.style.top = (g.padT + 4) + "px";
+    var W = 36;
+    if (near) G.wrap(near.text, W - 4, 2).forEach(function (ln) { lines.push([[ln, "tone-text tt-ev"]]); });
+    var bf = new G.Buf(W, lines.length + 2);
+    bf.box(0, 0, W, lines.length + 2, "tone-muted");
+    bf.put(2, 0, " " + fmt.clock(r.t).slice(0, 5) + (V.data.hours > 24 ? " · " + day(r.t) : "") + " ", "tone-bright tt-time");
+    lines.forEach(function (parts, i) {
+      var x = 2;
+      parts.forEach(function (pt) { x = bf.put(x, i + 1, G.clip(pt[0], W - 2 - x), pt[1]); });
+    });
+    G.paint(V.tip, bf, V.tipSt);
+    V.tip.hidden = false;
+    var cx = g.x0 + cur, left = cx + 2;
+    if (left + W > V.C - 1) left = cx - 1 - W;
+    V.tip.style.left = Math.max(0, left) * G.cw + "px";
+    V.tip.style.top = G.ch + "px";
   }
 
   /* ---------- the same data as a table (≤ 60 rows, bucketed) ---------- */
   function renderTable() {
     var wrap = V.tableWrap, d = V.data;
-    wrap.textContent = "";
-    if (!d || !d.rows.length) { wrap.appendChild(h("div", { "class": "hs-empty", text: "Nothing to show yet." })); return; }
+    if (!d || !d.rows.length) {
+      var e = new G.Buf(V.C, 1);
+      e.put(0, 0, "Nothing to show yet.", "tone-dim hs-empty");
+      G.paint(wrap, e, V.tableSt);
+      return;
+    }
     var rows = d.rows, n = Math.min(60, rows.length), per = Math.ceil(rows.length / n), out = [];
     for (var i = 0; i < rows.length; i += per) {
-      var b = rows.slice(i, i + per), o = { t: b[0].t, t2: b[b.length - 1].t, battery: null, chip: null, w: 0, wn: 0, level: 0, eased: 0, paused: 0, top: {} };
-      b.forEach(function (r) {
+      var bk = rows.slice(i, i + per), o = { t: bk[0].t, t2: bk[bk.length - 1].t, battery: null, chip: null, w: 0, wn: 0, level: 0, eased: 0, paused: 0, top: {} };
+      bk.forEach(function (r) {
         if (r.battery !== null) o.battery = o.battery === null ? r.battery : Math.max(o.battery, r.battery);
         if (r.chip !== null) o.chip = o.chip === null ? r.chip : Math.max(o.chip, r.chip);
         if (r.systemW !== null) { o.w += r.systemW; o.wn++; }
@@ -509,24 +462,25 @@
       });
       out.push(o);
     }
-    var tb = h("tbody");
-    out.reverse().forEach(function (o) {
-      var top = Object.keys(o.top).sort(function (a, b) { return o.top[b] - o.top[a]; })[0] || "—";
-      tb.appendChild(h("tr", null, [
-        h("td", { text: fmt.clock(o.t).slice(0, 5) + "–" + fmt.clock(o.t2).slice(0, 5) + (d.hours > 24 ? " " + day(o.t) : "") }),
-        h("td", { "class": "num", text: fmt.temp(o.battery) }),
-        h("td", { "class": "num", text: fmt.temp(o.chip) }),
-        h("td", { "class": "num", text: o.wn ? fmt.watts(o.w / o.wn) : "—" }),
-        h("td", { text: top }),
-        h("td", { text: (HG.LEVELS[o.level] || "OK") + (o.eased || o.paused ? " · " + [o.eased ? o.eased + " slowed" : "", o.paused ? o.paused + " paused" : ""].filter(Boolean).join(", ") : "") })
-      ]));
+    var cols = [["time", 13 + (d.hours > 24 ? 7 : 0)], ["battery max", 12], ["chip max", 10], ["whole Mac avg", 14], ["busiest", 30], ["guard", 30]];
+    var b = new G.Buf(V.C, out.length + 3), x = 0;
+    cols.forEach(function (c, i) { b.put(x, 0, i > 0 && i < 4 ? G.padL(c[0], c[1]) : G.pad(c[0], c[1]), "tone-muted"); x += c[1] + 3; });
+    b.hline(0, 1, Math.min(V.C, x), "─", "tone-line");
+    out.reverse().forEach(function (o, k) {
+      var top = Object.keys(o.top).sort(function (a, c) { return o.top[c] - o.top[a]; })[0] || "—";
+      var vals = [
+        fmt.clock(o.t).slice(0, 5) + "–" + fmt.clock(o.t2).slice(0, 5) + (d.hours > 24 ? " " + day(o.t) : ""),
+        fmt.temp(o.battery), fmt.temp(o.chip), o.wn ? fmt.watts(o.w / o.wn) : "—", top,
+        (HG.LEVELS[o.level] || "OK") + (o.eased || o.paused ? " · " + [o.eased ? o.eased + " slowed" : "", o.paused ? o.paused + " paused" : ""].filter(Boolean).join(", ") : "")
+      ];
+      var xx = 0;
+      vals.forEach(function (v, i) {
+        var w = cols[i][1];
+        b.put(xx, k + 2, i > 0 && i < 4 ? G.padL(v, w) : G.pad(v, w), i === 5 && o.level ? (o.level >= 2 ? "tone-red" : "tone-amber") : i ? "tone-text" : "tone-dim");
+        xx += w + 3;
+      });
     });
-    wrap.appendChild(h("table", { "class": "htable" }, [
-      h("thead", null, h("tr", null, ["Time", "Battery max", "Chip max", "Whole Mac avg", "Busiest", "Guard"].map(function (x, i) {
-        return h("th", { "class": i > 0 && i < 4 ? "num" : null, scope: "col", text: x });
-      }))),
-      tb
-    ]));
+    G.paint(wrap, b, V.tableSt);
   }
 
   HG.history = { state: state };

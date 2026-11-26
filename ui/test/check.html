@@ -17,6 +17,7 @@
 <pre id="out"></pre>
 
 <script src="../js/core.js"></script>
+<script src="../js/grid.js"></script>
 <script src="../sample-snapshot.js"></script>
 <script src="../samples/guard-off.js"></script>
 <script src="../samples/empty.js"></script>
@@ -40,6 +41,11 @@
   function ok(cond, msg) { log.push((cond ? "ok   " : "FAIL ") + msg); if (!cond) failures.push(msg); }
   function eq(a, b, msg) { ok(a === b, msg + " (got " + JSON.stringify(a) + ", want " + JSON.stringify(b) + ")"); }
   function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  /* play `ms` of the loop's frames at 10 fps through FLOW's own frame step (a
+     headless browser's virtual clock can skip real frames), only while the loop runs */
+  async function frames(ms) {
+    for (var t = 0; t < ms; t += 100) { if (HG.anim.running) HG.flow.debug().tick(0.1); await wait(10); }
+  }
   function live(sel) {
     return Array.prototype.filter.call(document.querySelectorAll(sel), function (el) {
       return !el.closest("[data-leaving]");
@@ -157,11 +163,11 @@
     ok([31, 40, 41, 42, 43, 44].every(function (pid) { return live('[data-node="proc"][data-pid="' + pid + '"]').length === 1; }),
       "quiet Mac: the top six by watts are the ones shown");
     ok(live('[data-node="proc"][data-pid="45"]').length === 0, "quiet Mac: the seventh is folded into rest of Mac");
-    var idleEdges = Array.prototype.filter.call(document.querySelectorAll('.src-g[data-status="idle"]'), function (g) {
-      return !g.hasAttribute("data-leaving");
-    }).map(function (g) { return g.querySelector(".pipe.up .p-edge").style.stroke.replace(/\s/g, ""); });
-    eq(idleEdges.length, 5, "quiet Mac: five idle fillers");
-    ok(idleEdges.every(function (s) { return s.indexOf("158,174,124") >= 0; }), "quiet Mac: idle fillers are drawn in the quiet 'left alone' colour");
+    var idleRows = live('[data-node="proc"][data-status="idle"]');
+    eq(idleRows.length, 5, "quiet Mac: five idle fillers");
+    ok(idleRows.every(function (r) { var up = r.querySelector(".pipe.up"); return up && up.classList.contains("tone-olive") && /[·›]/.test(up.textContent); }),
+      "quiet Mac: idle fillers are drawn in the quiet 'left alone' colour, dotted");
+    ok(!idleRows.some(function (r) { return r.querySelector(".valve"); }), "quiet Mac: no valve on what the guard leaves alone");
     noJunk("quiet Mac");
     var q2 = next(quiet); q2.processes[6].watts = 0.0046;   // pid 45 edges past the smallest filler (0.004 W)
     for (k = 0; k < 5; k++) { q2 = next(q2); window.heat.update(q2); }
@@ -233,7 +239,7 @@
     ok(app.textContent.indexOf("guard isn't running") >= 0, "guard-off says the guard isn't running");
     eq(live('[data-valve="closed"]').length + live('[data-valve="half"]').length, 0, "guard-off: no held valves");
     eq(live('.valve[data-actuated="yes"]').length, 0, "guard-off: no valve shows an actuator");
-    eq(document.querySelector(".sig-bus").getAttribute("d"), "", "guard-off: no control lines");
+    eq(document.querySelectorAll(".sig-bus").length, 0, "guard-off: no control lines");
     eq(document.querySelector(".guard").getAttribute("data-level"), "-1", "guard-off: guard block is in its off state");
     ok(document.querySelector(".snooze").disabled, "guard-off: snooze is disabled");
     noJunk("guard-off");
@@ -303,15 +309,31 @@
     window.heat.visibility(true);
     await wait(80);
     ok(HG.anim.running === true, "visibility(true) resumes the animation loop");
-    ok(HG.anim.fps <= 20, "animation capped at 20 fps");
-    // a window that isn't focused shows a still frame: the loop stops, the comets stay
+    ok(HG.anim.fps <= 10, "animation capped at 10 fps (" + HG.anim.fps + ")");
+    // while frames run, only the animated runs change: every other line stays as it was
     window.heat.update(next(HG.SAMPLE));
+    await wait(30);
+    function lines() { return Array.prototype.map.call(document.querySelectorAll(".flow-view .ghost > .gl"), function (l) {
+      var c = l.cloneNode(true);
+      Array.prototype.forEach.call(c.querySelectorAll("[data-anim]"), function (a) { a.textContent = ""; });
+      return c.innerHTML;
+    }); }
+    function animText() { return Array.prototype.map.call(document.querySelectorAll(".flow-view [data-anim]"), function (a) { return a.textContent; }).join("|"); }
+    var before0 = lines(), anim0 = animText();
+    await frames(1200);
+    var before1 = lines(), anim1 = animText();
+    ok(JSON.stringify(before0) === JSON.stringify(before1), "frames change only the animated runs (no line rebuilt between readings)");
+    ok(anim0 !== anim1, "the » and › glyphs move while focused");
+    ok(document.querySelectorAll(".flow-view [data-anim]").length > 10, "the pipes, trunk and tank surface are animated runs (" + document.querySelectorAll(".flow-view [data-anim]").length + ")");
+    var clocks = HG.flow.debug().clocks, fast = Object.keys(clocks).filter(function (k) { return clocks[k].v > 3; });
+    eq(fast.length, 0, "no glyph steps more than 3 times a second");
+    // a window that isn't focused shows a still frame: the loop stops, the glyphs stay
     window.heat.focus(false);
     ok(HG.anim.running === false, "focus(false) stops the animation loop");
-    var cv = document.querySelector(".flow-cv"), cx = cv.getContext("2d");
-    var px = cx.getImageData(0, 0, cv.width, cv.height).data, lit = 0;
-    for (var pi = 3; pi < px.length; pi += 4) if (px[pi]) lit++;
-    ok(lit > 500, "unfocused: the still frame keeps its comets (" + lit + " px)");
+    var still0 = animText();
+    ok(/[»›]/.test(still0), "unfocused: the still frame keeps its marching glyphs");
+    await frames(400);
+    eq(animText(), still0, "unfocused: nothing moves");
     window.heat.update(next(HG.SAMPLE));
     ok(HG.anim.running === false, "unfocused: a new reading doesn't restart the loop");
     window.heat.focus(true);
@@ -320,15 +342,58 @@
     // nothing that changes every second runs a CSS transition (once any fade
     // from a real change, like the heat tone above, has finished)
     await wait(600);
-    [".c-gbar i", ".cores b", ".src-split i", ".tank-fill", ".g-bar i"].forEach(function (sel) {
+    [".flow-view", ".flow-view .gl", ".flow-view .liq", ".flow-view .valve", ".flow-view .g-bar"].forEach(function (sel) {
       var el = document.querySelector(sel);
       var d = el ? getComputedStyle(el).transitionDuration : "missing";
       ok(el && d.split(",").every(function (x) { return parseFloat(x) === 0; }), "no transition on per-second " + sel + " (" + d + ")");
     });
+    await gridChecks();
     await task6();
     await task9();
+    await headerFit();
     ok(JSON.stringify(HG.SAMPLE) === sampleBefore, "HG.SAMPLE is never changed by updates");
   }
+  /* a rule card's words, with its box lines and line breaks taken out */
+  function cardText(el) {
+    return Array.prototype.map.call(el.querySelectorAll(".gl"), function (l) {
+      return l.textContent.replace(/[│┌┐└┘─]/g, " ").trim();
+    }).join(" ").replace(/\s+/g, " ");
+  }
+
+  /* ---------- the character grid ---------- */
+  function rowWidth(l) { var r = document.createRange(); r.selectNodeContents(l); return r.getBoundingClientRect().width; }
+  async function gridChecks() {
+    var G = HG.grid;
+    ok(G.cw > 4 && G.ch >= 14, "the character cell is measured (" + G.cw.toFixed(3) + " × " + G.ch + " px)");
+    eq(Object.keys(G.sub).join(""), "", "every drawing glyph is one cell wide in this font (none replaced)");
+    var rows = Array.prototype.slice.call(document.querySelectorAll(".flow-view .ghost > .gl"));
+    var C = HG.flow.debug().C;
+    var off = rows.filter(function (l) { return Math.abs(rowWidth(l) - C * G.cw) > 0.75; });
+    eq(off.length, 0, "every FLOW line is exactly " + C + " cells wide" + (off.length ? " (" + off.length + " off, e.g. " + rowWidth(off[0]).toFixed(2) + " px)" : ""));
+    /* the columns line up: every │ of the E manifold sits at one x */
+    var xs = {};
+    Array.prototype.forEach.call(document.querySelectorAll(".flow-view .hdr-e"), function (e) { if (/[│┼┤┬┐└]/.test(e.textContent)) xs[Math.round(e.getBoundingClientRect().left * 4) / 4] = 1; });
+    eq(Object.keys(xs).length, 1, "the E manifold is one straight column (" + Object.keys(xs).join(", ") + ")");
+    /* untrusted names in other scripts, wide characters and direction marks can't move the columns */
+    var odd = fresh(HG.SAMPLE);
+    odd.processes[0].name = "微信\u202Eabc\u0301x🔥 ﷽ name";
+    odd.processes[0].project = "日本語プロジェクト";
+    window.heat.update(odd);
+    await wait(30);
+    rows = Array.prototype.slice.call(document.querySelectorAll(".flow-view .ghost > .gl"));
+    off = rows.filter(function (l) { return Math.abs(rowWidth(l) - C * G.cw) > 0.75; });
+    eq(off.length, 0, "odd text: every FLOW line is still exactly " + C + " cells wide" + (off.length ? " (" + off.length + " off, e.g. " + rowWidth(off[0]).toFixed(2) + " px)" : ""));
+    ok(!/\u202E/.test(document.querySelector(".flow-view").textContent), "odd text: direction overrides are dropped");
+    HG.tabs.show("processes");
+    await wait(30);
+    var prow = Array.prototype.slice.call(document.querySelectorAll(".proc-view tr.prow, .proc-view .p-cols, .proc-view .p-top"));
+    var pw = prow.map(rowWidth), pwBad = pw.filter(function (w) { return Math.abs(w - pw[0]) > 0.75; });
+    eq(pwBad.length, 0, "every PROCESSES line is the same width, odd names included (" + pw[0].toFixed(1) + " px)");
+    HG.tabs.show("flow");
+    window.heat.update(fresh(HG.SAMPLE));
+    await wait(30);
+  }
+
   /* ---------- Task 6: the other tabs, the drill, the deferred fixes ---------- */
   function rowsOf() { return Array.prototype.slice.call(document.querySelectorAll(".proc-view tr.prow")); }
   function pidsOf() { return rowsOf().map(function (r) { return +r.getAttribute("data-pid"); }); }
@@ -393,7 +458,7 @@
     old.events = [{ t: old.t - 80000, text: "an old event", kind: "info" }];
     window.heat.update(old);
     await wait(20);
-    var lt = function () { return document.querySelector(".glog li .l-t").textContent; };
+    var lt = function () { return document.querySelector(".flow-view .l-t").textContent; };
     var before = lt();
     var realNow = HG.store.now;
     HG.store.now = function () { return realNow() + 7300; };
@@ -480,7 +545,9 @@
     await wait(40);
     eq(window.__pwned, 0, "table injection: no handler ran");
     eq(app.querySelectorAll("img, script, svg[onload], b[onmouseover], [onerror]").length, 0, "table injection: no injected elements");
-    ok(app.textContent.indexOf('<img src=x onerror="window.__pwned=1">') >= 0, "table injection: name shown literally");
+    var evRow = document.querySelector('.proc-view tr.prow[data-pid="' + e0.pid + '"]');
+    ok(evRow && evRow.querySelector(".n-name").textContent.indexOf("<img src=x") === 0 && evRow.title.indexOf("<script>") >= 0,
+      "table injection: name and command shown literally (the name cut to its column, the command in full in the tooltip)");
     window.heat.update(off);
     await wait(20);
     noJunk("processes guard-off");
@@ -500,17 +567,19 @@
     window.heat.history({ hours: 1, rows: rows, events: [{ t: t1 - 1200, text: "PAUSE: battery 40.1 °C", kind: "pause" }] });
     await wait(40);
     var chart = document.querySelector(".hist-view .hist-chart");
-    ok(!!chart && !!chart.querySelector("canvas"), "history draws on a canvas");
+    ok(!!chart && chart.querySelectorAll(".gl").length > 10 && /[▁▂▃▄▅▆▇█]/.test(chart.textContent), "history draws a text chart of block characters");
+    ok(!document.querySelector("canvas, svg"), "no canvas or SVG anywhere");
+    ok(/┄/.test(chart.textContent) && /37 slow/.test(chart.textContent) && /40 pause/.test(chart.textContent), "history draws the 37/40 limits as ┄ lines");
     eq(chart.getAttribute("data-rows"), "120", "history plotted every row");
     ok(+chart.getAttribute("data-markers") > 0, "history marks where the guard slowed or paused");
     ok(/36\.0 °C/.test(document.querySelector(".hist-view").textContent), "history summary shows the hottest battery");
     // hover readout
-    var cv = chart.querySelector("canvas.hist-over") || chart.querySelector("canvas");
-    var rect = cv.getBoundingClientRect();
-    cv.dispatchEvent(new PointerEvent("pointermove", { clientX: rect.left + rect.width * 0.5, clientY: rect.top + rect.height * 0.3, bubbles: true }));
+    var rect = chart.getBoundingClientRect();
+    chart.dispatchEvent(new PointerEvent("pointermove", { clientX: rect.left + rect.width * 0.5, clientY: rect.top + rect.height * 0.3, bubbles: true }));
     await wait(80);
     var tip = document.querySelector(".hist-view .hist-tip");
     ok(tip && !tip.hidden && /°C/.test(tip.textContent) && /W/.test(tip.textContent), "history hover readout shows the values");
+    ok(chart.querySelectorAll(".h-cur").length > 5, "history hover draws a │ cursor through the charts");
     document.querySelector('.hist-view [data-hours="168"]').click();
     ok(spy.sent.some(function (c) { return c.cmd === "history" && c.hours === 168; }), "7 d asks for 168 hours");
     spy.restore();
@@ -528,9 +597,10 @@
       ok(!!document.querySelector('.rules-view .rule[data-rule="' + r + '"] [data-gauge]'), "rules: " + r + " has a gauge");
     });
     eq(document.querySelector('.rules-view [data-rule="battery"] [data-gauge]').getAttribute("data-value"), "30.4", "rules: battery gauge reads the live value");
-    ok(/37 °C/.test(document.querySelector('.rules-view [data-rule="battery"]').textContent), "rules: battery sentence names 37 °C");
+    ok(/37 °C/.test(cardText(document.querySelector('.rules-view [data-rule="battery"]'))), "rules: battery sentence names 37 °C");
+    ok(/\[█+░*\] 30\.4 of 37 °C to slow/.test(cardText(document.querySelector('.rules-view [data-rule="battery"]'))), "rules: the battery gauge reads [███░░] 30.4 of 37 °C to slow");
     // macOS's hard throttling pauses work only on two checks in a row and with something really hot
-    var prText = function () { return document.querySelector('.rules-view [data-rule="pressure"]').textContent; };
+    var prText = function () { return cardText(document.querySelector('.rules-view [data-rule="pressure"]')); };
     ok(/two checks in a row/.test(prText()) && /85 °C/.test(prText()) && /35 °C/.test(prText()) && !/whatever the temperatures/.test(prText()),
       "rules: the throttling sentence says it needs two checks and real heat (chip 85 °C or battery 35 °C)");
     var pcm = fresh(HG.SAMPLE); pcm.limits.pressureChipMin = 80;
@@ -748,7 +818,9 @@
     // without self.pids (the browser demo, an older app) nothing is grouped
     window.heat.update(withApp(fresh(HG.SAMPLE), null));
     await wait(20);
-    ok(srcNames().indexOf("this window") < 0 && srcNames().indexOf("com.apple.WebKit.GPU") >= 0, "without self.pids the helpers show one by one");
+    var gpu = live('[data-node="proc"][data-pid="91002"]')[0];
+    ok(srcNames().indexOf("this window") < 0 && gpu && /^com\.apple\.WebKi/.test(gpu.querySelector(".src-name").textContent) && /com\.apple\.WebKit\.GPU/.test(gpu.title),
+      "without self.pids the helpers show one by one");
     // junk in self.pids is ignored
     window.heat.update(withApp(fresh(HG.SAMPLE), ["91002", null, {}, -1]));
     await wait(20);
@@ -760,19 +832,19 @@
     calm.sensors.battery = 30.4;
     window.heat.update(calm);
     await wait(30);
-    var fill = document.querySelector(".tank-fill"), ptr = document.querySelector(".tank-ptr");
+    var fv = document.querySelector(".flow-view");
     var same = next(calm);
     same.sensors.battery = 31.2;
     window.heat.update(same);
-    ok(longestTransition(fill) === 0 && longestTransition(ptr) === 0, "same heat tone: the tank snaps (no per-second fade)");
+    ok(longestTransition(fv) === 0, "same heat tone: the tank snaps (no per-second fade)");
     var warm = next(same);
     warm.sensors.battery = 38.2;
     window.heat.update(warm);
-    ok(longestTransition(fill) >= 0.25 && longestTransition(ptr) >= 0.25,
-      "heat tone change: the tank fill and pointer fade (" + longestTransition(fill) + " s)");
-    eq(getComputedStyle(fill).transitionProperty.indexOf("fill") >= 0, true, "the fade is on the colour");
+    ok(longestTransition(fv) >= 0.25, "heat tone change: the tank and trunk fade (" + longestTransition(fv) + " s)");
+    eq(getComputedStyle(fv).transitionProperty.indexOf("--liq") >= 0, true, "the fade is on the heat colour");
+    ok(document.querySelectorAll(".flow-view .liq").length > 5, "the tank, the trunk and the pointer share the heat colour");
     await wait(700);
-    ok(longestTransition(fill) === 0 && longestTransition(ptr) === 0, "after the fade the tank has no transition again");
+    ok(longestTransition(fv) === 0, "after the fade the tank has no transition again");
     window.heat.update(next(calm));
     await wait(20);
 
@@ -784,9 +856,40 @@
       return a.playState === "running" && !(window.CSSTransition && a instanceof CSSTransition);
     }).length : 0;
     eq(running, 0, "unfocused: no CSS animation is running");
-    ok(getComputedStyle(document.querySelector(".flow-svg")).willChange.indexOf("transform") >= 0,
-      "the flow drawing has its own layer");
+    ok(/paint|content|strict/.test(getComputedStyle(document.querySelector(".flow-view .gl")).contain),
+      "each line of the drawing is contained, so a change in one doesn't repaint the rest");
     window.heat.focus(true);
+  }
+
+  /* ---------- the header fits: tabs and the right-hand items never touch ---------- */
+  function headerGap() {
+    var tabs = document.querySelectorAll(".top .tab");
+    var last = tabs[tabs.length - 1], el = last.nextElementSibling;
+    while (el && !el.textContent.trim()) el = el.nextElementSibling;
+    var intact = Array.prototype.every.call(tabs, function (t) { return /^[\[ ][a-zA-Z]+( \d+)?[\] ]$/.test(t.textContent); });
+    return { cells: el ? (el.getBoundingClientRect().left - last.getBoundingClientRect().right) / HG.grid.cw : Infinity, intact: intact, text: document.querySelector(".top-line").textContent };
+  }
+  async function headerFit() {
+    var app = document.getElementById("app"), inset = document.createElement("style");
+    inset.textContent = "#app.hg-app > header.top { padding-left: 86px; }";
+    HG.tabs.show("flow");
+    var cases = [["1100 px", "1100px", false], ["1100 px with the window buttons' inset", "1100px", true], ["1440 px", "", false]];
+    for (var i = 0; i < cases.length; i++) {
+      var c = cases[i];
+      app.style.width = c[1];
+      if (c[2]) document.head.appendChild(inset); else inset.remove();
+      var big = fresh(HG.SAMPLES.crowded);        /* four-digit counts: the widest tabs */
+      big.power.system = 113.6; big.sensors.battery = 39.94;
+      window.heat.update(big);
+      await wait(60);
+      var gp = headerGap();
+      ok(gp.intact && gp.cells >= 1.9, "header at " + c[0] + ": at least 2 empty cells between the tabs and the readouts (" +
+        gp.cells.toFixed(2) + " cells; " + JSON.stringify(gp.text.replace(/\s+/g, " ")) + ")");
+    }
+    inset.remove();
+    app.style.width = "";
+    window.heat.update(fresh(HG.SAMPLE));
+    await wait(60);
   }
 
   run().then(function () {

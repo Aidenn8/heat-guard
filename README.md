@@ -5,7 +5,7 @@ pauses the project work that is heating it, then lets it carry on once the Mac c
 anything, needs no admin password, and comes with a live window, **Heat.app**, that shows where the heat
 is coming from.
 
-![The drill in Heat.app: the battery warms past 37 °C and the two busiest jobs move to the efficiency cores; past 40 °C they are paused](docs/media/drill.gif)
+![The drill in Heat.app, drawn in text: the battery tank fills past 37 °C and the two busiest jobs' valves turn to slowed; past 40 °C they close and their pipes stop](docs/media/drill.gif)
 
 *The drill: a pretend hot spell, sped up 3.5×, playing over the app's demo data. Nothing is really paused.*
 
@@ -90,27 +90,30 @@ The same buttons are in Heat.app.
 ## Heat.app
 
 A live window onto the guard. It reads every process's power from macOS's own energy counters, and the
-whole Mac's power draw from its power sensor, once a second while you're using it.
+whole Mac's power draw from its power sensor, once a second while you're using it. The whole window is
+drawn in text: box lines, block characters and coloured letters on one monospace grid.
 
-![FLOW: each busy process is a line feeding the chip's performance and efficiency cores, then the battery tank; the guard sits above with its valves](docs/media/flow.png)
+![FLOW in text: each busy process is a row of marching » glyphs through its valve into the chip's efficiency and performance cores, then a double-line trunk into the battery tank; the guard's box sits above the chip](docs/media/flow.png)
 
-**Flow**: where the heat comes from right now. Each busy process is a pipe into the chip and on to the
-battery; a valve on each pipe shows what the guard may do to it.
+**Flow**: where the heat comes from right now. Each busy process is a pipe of marching `»` into the
+chip and on to the battery tank, which fills in the heat colour against its 35, 37 and 40 °C marks. A
+valve on each pipe the guard can act on shows what it is doing: `┤▶├` open, `┤»├` slowed (the pipe runs
+on into the efficiency cores), `┤╳├` paused (the pipe after it stands empty).
 
 | | |
 |---|---|
 | ![The drill at EASE: two jobs moved to the efficiency cores](docs/media/drill-ease.png) | ![The drill at PAUSE: two jobs frozen](docs/media/drill-pause.png) |
 | **Drill, EASE**: past 37 °C the two busiest jobs move to the efficiency cores. | **Drill, PAUSE**: past 40 °C they are frozen; the rest of the Mac carries on. |
 | ![PROCESSES: every process with its power, CPU and the guard's verdict](docs/media/processes.png) | ![HISTORY: battery, chip and whole-Mac power over the last hour](docs/media/history.png) |
-| **Processes**: every process, its power, and what the guard makes of it and why. | **History**: battery, chip and power over an hour to a week, with the limits drawn in. |
-| ![RULES: each rule as a sentence with a live gauge](docs/media/rules.png) | |
-| **Rules**: each rule in plain words, with a live gauge of how close it is. | |
+| **Processes**: every process, its power, and what the guard makes of it and why. | **History**: battery, chip and power over an hour to a week in block characters, with the limits drawn in. |
+| ![RULES: each rule as a sentence in a box with a text gauge](docs/media/rules.png) | |
+| **Rules**: each rule in plain words, with a text gauge of how close it is. | |
 
 The **Drill** button plays a 75-second pretend hot spell so you can see what the guard would do.
 Nothing real is slowed or paused. Screenshots here use the app's built-in demo data.
 
 **What the window costs.** It runs only while it is open (closing the window quits it) and does nothing
-while minimised or covered. Measured on the M2 Air: about **0.06 W** while you're using it, about
+while minimised or covered. Measured on the M2 Air: under **0.1 W** while you're using it, about
 **0.02 W** sitting visible in the background, **0 W** hidden. The guard itself uses about **0.06% of one
 CPU core**.
 

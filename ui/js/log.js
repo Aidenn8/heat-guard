@@ -1,14 +1,15 @@
-/* LOG: everything the guard has said, newest first, filterable by kind.
+/* LOG: everything the guard has said, newest first, filterable by kind,
+   as plain lines on the grid (time, how long ago, a coloured kind, the text).
    Each snapshot carries the last 200 events; this keeps up to 500 across
    readings (and merges older ones that come with HISTORY), de-duplicated.
    Drill events are shown while the drill runs and never kept. */
 (function () {
   "use strict";
-  var HG = window.HG, fmt = HG.fmt, h = HG.h;
+  var HG = window.HG, fmt = HG.fmt, h = HG.h, G = HG.grid;
   var MAX = 500;
   var KINDS = [
     ["pause", "paused", "red"], ["slow", "slowed", "amber"], ["resume", "resumed", "green"], ["manual", "you", "orange"],
-    ["guard", "guard", "orange"], ["warn", "warning", "amber"], ["error", "error", "red"], ["info", "note", "dim"]
+    ["guard", "guard", "orange"], ["warn", "warning", "amber"], ["error", "error", "red"], ["info", "note", "muted"]
   ];
   var KIND = Object.create(null);
   KINDS.forEach(function (k) { KIND[k[0]] = { label: k[1], tone: k[2] }; });
@@ -62,29 +63,49 @@
   var V = null;
 
   function mount(el) {
-    V = { el: el, rows: new Map(), days: new Map() };
-    V.chips = h("span", { "class": "sec-chips" });
-    V.stat = h("span", { "class": "micro" });
+    G.ready();
+    V = { el: el, rows: new Map(), days: new Map(), C: 0, headSt: {} };
+    V.root = h("section", { "class": "log-view gview" });
+    V.host = h("div", { "class": "ghost" });
+    V.head = h("div", { "class": "log-head" });
     V.list = h("ol", { "class": "loglist" });
-    V.empty = h("div", { "class": "log-empty", hidden: true });
-    V.root = h("section", { "class": "log-view" }, [
-      h("div", { "class": "sec-head" }, [h("span", { "class": "sec-title", text: "Log" }), V.chips, h("span", { "class": "sec-fill" }), V.stat]),
-      h("div", { "class": "log-scroll panel" }, [V.list, V.empty])
-    ]);
+    V.empty = h("div", { "class": "gl log-empty tone-dim", hidden: true });
+    V.scroll = h("div", { "class": "log-scroll" }, [V.list, V.empty]);
+    V.host.appendChild(V.head);
+    V.host.appendChild(h("div", { "class": "gl" }));
+    V.host.appendChild(V.scroll);
+    V.root.appendChild(V.host);
     el.appendChild(V.root);
-    V.chips.addEventListener("click", function (e) {
+    V.head.addEventListener("click", function (e) {
       var b = e.target.closest("[data-kind]");
       if (!b) return;
       filter = b.getAttribute("data-kind");
       V.chipKey = null;
       render();
     });
+    if (window.ResizeObserver) { V.ro = new ResizeObserver(function () { size(); }); V.ro.observe(V.root); }
+    else { V.onResize = size; window.addEventListener("resize", V.onResize); }
+    size();
     render();
   }
   function unmount() {
     if (!V) return;
+    if (V.ro) V.ro.disconnect();
+    if (V.onResize) window.removeEventListener("resize", V.onResize);
     V.root.remove();
     V = null;
+  }
+  function size() {
+    if (!V) return;
+    var fit = G.place(V.root, V.host, true), C = fit.C, R = fit.R;
+    if (C < 60 || R < 6) return;
+    V.scroll.style.height = (R - 2) * G.ch + "px";
+    if (C === V.C) return;
+    V.C = C;
+    /* the lines are cut to the width: build them again */
+    V.list.textContent = "";
+    V.rows = new Map(); V.days = new Map(); V.chipKey = null;
+    render();
   }
 
   function dayLabel(t, now) {
@@ -109,7 +130,7 @@
     var all = drillEvents.length ? drillEvents.concat(list).sort(function (a, b) { return b.t - a.t; }) : list;
     var counts = { all: all.length };
     all.forEach(function (e) { var k = kindOf(e); counts[k] = (counts[k] || 0) + 1; });
-    renderChips(counts);
+
     var shown = filter === "all" ? all : all.filter(function (e) { return kindOf(e) === filter; });
     var now = HG.store.now();
 
@@ -122,7 +143,11 @@
         lastDay = dl;
         var dk = "day|" + dl;
         var dn = V.days.get(dk);
-        if (!dn) { dn = h("li", { "class": "lday", text: dl }); V.days.set(dk, dn); }
+        if (!dn) {
+          dn = h("li", { "class": "lday" }, [h("span", { "class": "tone-line", text: G.fix("── ") }), h("span", { "class": "tone-muted", text: dl + " " }),
+            h("span", { "class": "tone-line", text: G.fix(G.rep("─", Math.max(0, V.C - G.width(dl) - 5))) })]);
+          V.days.set(dk, dn);
+        }
         want.add(dk);
         place(dn);
       }
@@ -130,14 +155,15 @@
       var r = V.rows.get(e.key);
       if (!r) { r = buildRow(e); V.rows.set(e.key, r); }
       place(r.li);
-      HG.text(r.rel, rel(e.t, now));
+      HG.text(r.rel, G.pad(rel(e.t, now), 17));
     });
     while (at) { var nx = at.nextSibling; at.remove(); at = nx; }
     V.rows.forEach(function (r, k) { if (!want.has(k)) V.rows.delete(k); });
     V.days.forEach(function (n, k) { if (!want.has(k)) V.days.delete(k); });
     V.empty.hidden = shown.length > 0;
     if (!shown.length) HG.text(V.empty, filter === "all" ? "Nothing logged yet." : "No “" + KIND[filter].label + "” events kept.");
-    HG.text(V.stat, list.length + " events kept" + (list.length >= MAX ? " (the newest " + MAX + ")" : "") + ", newest first");
+    V.statText = list.length + " events kept" + (list.length >= MAX ? " (the newest " + MAX + ")" : "") + ", newest first";
+    drawHead(counts);
   }
 
   function rel(t, now) {
@@ -148,35 +174,41 @@
     if (!V) return;
     V.relAt = performance.now();
     var now = HG.store.now();
-    V.rows.forEach(function (r) { HG.text(r.rel, rel(r.t, now)); });
+    V.rows.forEach(function (r) { HG.text(r.rel, G.pad(rel(r.t, now), 17)); });
   }
 
   function buildRow(e) {
     var k = kindOf(e), info = KIND[k];
     var r = { t: e.t };
+    var room = Math.max(10, V.C - 41 - (e.drill ? 9 : 0));
     r.li = h("li", { "class": "lrow k-" + k + (e.drill ? " is-drill" : ""), "data-kind": k, "data-t": String(e.t), title: e.text }, [
-      h("span", { "class": "lr-time", text: fmt.clock(e.t) }),
-      r.rel = h("span", { "class": "lr-rel" }),
-      h("span", { "class": "lr-kind tone-" + info.tone }, [h("i"), info.label]),
-      h("span", { "class": "lr-text", text: e.text }),
-      e.drill ? h("span", { "class": "pill tone-amber lr-drill", text: "drill" }) : null
+      h("span", { "class": "lr-time tone-dim", text: "  " + fmt.clock(e.t) + "  " }),
+      r.rel = h("span", { "class": "lr-rel tone-dim" }),
+      h("span", { "class": "lr-kind tone-" + info.tone, text: G.pad(info.label, 9) }),
+      h("span", { "class": "lr-text " + (e.drill ? "tone-amber" : "tone-text"), text: G.clip(e.text, room) }),
+      e.drill ? h("span", { "class": "tone-amber lr-drill", text: "  [drill]" }) : null
     ]);
     return r;
   }
 
-  function renderChips(counts) {
-    var key = JSON.stringify(counts) + filter;
+  /* the head line: title, a chip per kind that has events, the count */
+  function drawHead(counts) {
+    var key = JSON.stringify(counts) + filter + V.statText + V.C;
     if (key === V.chipKey) return;
     V.chipKey = key;
-    V.chips.textContent = "";
-    [["all", "all", "muted"]].concat(KINDS).forEach(function (k) {
-      var n = counts[k[0]] || 0;
-      if (!n && k[0] !== "all" && filter !== k[0]) return;
-      V.chips.appendChild(h("button", {
-        "class": "fchip tone-" + k[2] + (filter === k[0] ? " is-active" : ""), type: "button", "data-kind": k[0],
-        "aria-pressed": filter === k[0] ? "true" : "false"
-      }, [k[0] === "all" ? null : h("i", { "class": "dot" }), k[1], h("span", { "class": "badge", text: String(n) })]));
+    var b = new G.Buf(V.C, 1), x = b.put(0, 0, "LOG", "tone-bright sec-title") + 2;
+    [["all", "all", "text"]].concat(KINDS).forEach(function (k) {
+      var n = counts[k[0]] || 0, on = filter === k[0];
+      if (!n && k[0] !== "all" && !on) return;
+      var g = G.group("button", "fchip tone-" + k[2] + (on ? " is-active" : ""), { "data-kind": k[0], "aria-pressed": on ? "true" : "false" });
+      x = b.put(x, 0, "[", on ? "tone-green" : "tone-dim", { g: g });
+      x = b.put(x, 0, k[1], on ? "tone-bright" : "tone-" + k[2], { g: g });
+      x = b.put(x, 0, " ", "", { g: g });
+      x = b.put(x, 0, String(n), (on ? "tone-green" : "tone-muted") + " badge", { g: g });
+      x = b.put(x, 0, "]", on ? "tone-green" : "tone-dim", { g: g }) + 1;
     });
+    b.put(V.C - G.width(V.statText), 0, V.statText, "tone-dim");
+    G.paint(V.head, b, V.headSt);
   }
 
   HG.tabs.register("log", { label: "Log", order: 40, count: function () { return list.length; }, mount: mount, unmount: unmount });
